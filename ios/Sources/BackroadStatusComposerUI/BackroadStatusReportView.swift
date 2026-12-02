@@ -22,20 +22,17 @@ import BackroadStatusMapKit
 public struct BackroadStatusReportView<Map: View>: View {
     let roadId: String
     let mapStyleURL: URL
-    let roadName: String?
     let mapBuilder: (ComposerMapBinding) -> Map
     let onRevert: (() -> Void)?
 
     public init(
         roadId: String,
         mapStyleURL: URL,
-        roadName: String? = nil,
         onRevert: (() -> Void)? = nil,
         @ViewBuilder map mapBuilder: @escaping (ComposerMapBinding) -> Map
     ) {
         self.roadId = roadId
         self.mapStyleURL = mapStyleURL
-        self.roadName = roadName
         self.onRevert = onRevert
         self.mapBuilder = mapBuilder
     }
@@ -43,7 +40,6 @@ public struct BackroadStatusReportView<Map: View>: View {
     public var body: some View {
         ReportComposerView(
             roadId: roadId,
-            initialRoadName: roadName,
             mapStyleURL: mapStyleURL,
             onRevert: onRevert,
             mapBuilder: mapBuilder

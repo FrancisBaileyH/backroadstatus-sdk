@@ -117,8 +117,7 @@ struct YourMapScreen: View {
         .sheet(item: $composingFor) { road in
             BackroadStatusReportView(
                 roadId: road.id,
-                mapStyleURL: yourStyleURL,
-                roadName: road.name
+                mapStyleURL: yourStyleURL
             ) { binding in
                 MapLibreComposerMap(binding: binding)
             }
@@ -155,8 +154,7 @@ import BackroadStatusMapboxUI
 .sheet(item: $composingFor) { road in
     BackroadStatusReportView(
         roadId: road.id,
-        mapStyleURL: yourStyleURL,
-        roadName: road.name
+        mapStyleURL: yourStyleURL
     ) { binding in
         MapboxComposerMap(binding: binding)
     }
@@ -279,7 +277,6 @@ Register the redirect scheme as an `AppAuthRedirectActivity` intent-filter in yo
 BackroadStatusReportScreen(
     roadId = tappedRoad.id,
     mapStyleUrl = yourStyleUrl,
-    roadName = tappedRoad.name,
     onDismiss = { navController.popBackStack() },
 ) { binding ->
     MapLibreComposerMap(binding = binding)  // or MapboxComposerMap(binding = binding)

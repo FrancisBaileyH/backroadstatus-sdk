@@ -111,7 +111,6 @@ public struct BackroadStatusPendingBulletinsView<Map: View>: View {
                 BackroadStatusReportView(
                     roadId: target.roadId,
                     mapStyleURL: mapStyleURL,
-                    roadName: target.roadName,
                     onRevert: revertCurrentEdit,
                     map: mapBuilder
                 )
@@ -251,7 +250,7 @@ public struct BackroadStatusPendingBulletinsView<Map: View>: View {
         }
         draftStore.save(draft)
         editingSubmission = payload
-        editingRoadId = EditingRoad(roadId: draft.roadId, roadName: draft.roadName)
+        editingRoadId = EditingRoad(roadId: draft.roadId)
     }
 
     private func retry(_ pending: PendingSubmission) {
@@ -289,6 +288,5 @@ private enum PendingBulletinsFormatters {
 /// queue — this struct carries just the road identity the composer needs.
 private struct EditingRoad: Identifiable, Equatable {
     let roadId: String
-    let roadName: String?
     var id: String { roadId }
 }

@@ -22,7 +22,6 @@ struct ReportComposerView<Map: View>: View {
     /// consumer passed to `init(roadId:)` and may be swapped at runtime when
     /// the user chooses to resume a draft that belongs to a different road.
     @State private var roadId: String
-    let initialRoadName: String?
     let mapStyleURL: URL
     let mapBuilder: (ComposerMapBinding) -> Map
     /// Non-nil when the composer was opened to edit an existing pending
@@ -137,17 +136,15 @@ struct ReportComposerView<Map: View>: View {
 
     init(
         roadId: String,
-        initialRoadName: String?,
         mapStyleURL: URL,
         onRevert: (() -> Void)? = nil,
         @ViewBuilder mapBuilder: @escaping (ComposerMapBinding) -> Map
     ) {
         _roadId = State(initialValue: roadId)
-        self.initialRoadName = initialRoadName
         self.mapStyleURL = mapStyleURL
         self.onRevert = onRevert
         self.mapBuilder = mapBuilder
-        _roadName = State(initialValue: initialRoadName ?? "")
+        _roadName = State(initialValue: "")
         // Pre-seed the resume prompt synchronously so an off-road draft
         // shows the alert on the very first render — no brief flash of the
         // new road's loading state behind the alert.

@@ -86,7 +86,7 @@ fun BackroadStatusPendingBulletinsScreen(
     var discardConfirmTarget by remember { mutableStateOf<PendingSubmission?>(null) }
     var draftConflictTarget by remember { mutableStateOf<PendingSubmission?>(null) }
     var missingSnapshotMessage by remember { mutableStateOf<String?>(null) }
-    var editingDraft by remember { mutableStateOf<Pair<String, String?>?>(null) } // roadId → roadName
+    var editingDraft by remember { mutableStateOf<String?>(null) } // roadId
 
     Scaffold(
         topBar = {
@@ -138,8 +138,8 @@ fun BackroadStatusPendingBulletinsScreen(
                             actionSheetTarget = null
                             // Any existing draft would be replaced on takeForEdit's save — warn first.
                             if (draftStore?.currentDraft != null) draftConflictTarget = target
-                            else performEdit(context, scope, target, queue, draftStore) { roadId, roadName ->
-                                editingDraft = roadId to roadName
+                            else performEdit(context, scope, target, queue, draftStore) { roadId ->
+                                editingDraft = roadId
                             } ?: Unit.let { missingSnapshotMessage = "This submission could no longer be found." }
                         },
                     ) { Text("Edit") }
@@ -187,8 +187,8 @@ fun BackroadStatusPendingBulletinsScreen(
             confirmButton = {
                 TextButton(onClick = {
                     draftConflictTarget = null
-                    performEdit(context, scope, target, queue, draftStore) { roadId, roadName ->
-                        editingDraft = roadId to roadName
+                    performEdit(context, scope, target, queue, draftStore) { roadId ->
+                        editingDraft = roadId
                     } ?: Unit.let { missingSnapshotMessage = "This submission could no longer be found." }
                 }) { Text("Replace draft", color = MaterialTheme.colorScheme.error) }
             },
@@ -207,13 +207,12 @@ fun BackroadStatusPendingBulletinsScreen(
         )
     }
 
-    editingDraft?.let { (roadId, roadName) ->
+    editingDraft?.let { roadId ->
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(onDismissRequest = { editingDraft = null }, sheetState = sheetState) {
             BackroadStatusReportScreen(
                 roadId = roadId,
                 mapStyleUrl = mapStyleUrl,
-                roadName = roadName,
                 onRevert = {
                     // Host flow: Pending restores the queue entry from the restoration
                     // payload. The restoration object is held in-memory here; a full
@@ -271,7 +270,7 @@ private fun performEdit(
     target: PendingSubmission,
     queue: SubmissionQueue?,
     draftStore: DraftStore?,
-    onOpenEdit: (String, String?) -> Unit,
+    onOpenEdit: (String) -> Unit,
 ): Unit? {
     if (queue == null || draftStore == null) return null
     val payload = queue.takeForEdit(target.id, destinationDirectory = draftStore.photosDir()) ?: return null
@@ -287,6 +286,6 @@ private fun performEdit(
         return null
     }
     draftStore.save(draft)
-    onOpenEdit(draft.roadId, draft.roadName)
+    onOpenEdit(draft.roadId)
     return Unit
 }

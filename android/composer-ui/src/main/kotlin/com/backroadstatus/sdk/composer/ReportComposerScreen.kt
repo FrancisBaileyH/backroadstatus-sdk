@@ -126,7 +126,6 @@ import java.util.UUID
 fun BackroadStatusReportScreen(
     roadId: String,
     mapStyleUrl: String,
-    roadName: String? = null,
     /**
      * Non-null when the composer was opened to edit an existing pending
      * submission. Triggers a third "Revert" option in the Cancel
@@ -153,7 +152,7 @@ fun BackroadStatusReportScreen(
 
     val mapDriver = remember { ComposerMapDriver(context) }
 
-    var roadNameState by remember { mutableStateOf(roadName.orEmpty()) }
+    var roadNameState by remember { mutableStateOf("") }
     var description by remember { mutableStateOf("") }
     var reportDate by remember { mutableStateOf(Date()) }
     var startStep by remember { mutableStateOf(0f) }
