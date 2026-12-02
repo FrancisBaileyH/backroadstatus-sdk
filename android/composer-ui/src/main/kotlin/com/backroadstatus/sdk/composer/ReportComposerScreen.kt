@@ -89,6 +89,7 @@ import com.backroadstatus.sdk.core.SubmissionOutcome
 import com.backroadstatus.sdk.core.SubmissionQueue
 import com.backroadstatus.sdk.core.VehicleCategory
 import com.backroadstatus.sdk.core.VehicleInput
+import com.backroadstatus.sdk.core.friendlySubmitError
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay

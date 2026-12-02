@@ -271,7 +271,7 @@ public final class SubmissionQueue: ObservableObject {
                 let retryable = Self.isRetryable(error)
                 print("[BackroadStatus] Submission \(entry.id) photo \(photoId) upload \(retryable ? "retryable" : "non-retryable"): \(error.localizedDescription)")
                 updated.state = retryable ? .queued : .failed
-                updated.lastError = error.localizedDescription
+                updated.lastError = friendlySubmitError(error)
                 persistUnreferencedPhotos(entry: updated, memoryPhotos: memoryPhotos)
                 saveToDisk(updated)
                 reloadPending()
@@ -298,7 +298,7 @@ public final class SubmissionQueue: ObservableObject {
             let retryable = Self.isRetryable(error)
             print("[BackroadStatus] Submission \(entry.id) createBulletin \(retryable ? "retryable" : "non-retryable"): \(error.localizedDescription)")
             updated.state = retryable ? .queued : .failed
-            updated.lastError = error.localizedDescription
+            updated.lastError = friendlySubmitError(error)
             // Photos are all referenced at this point — no bytes to keep
             // around. The entry JSON is enough for a retry or edit.
             saveToDisk(updated)

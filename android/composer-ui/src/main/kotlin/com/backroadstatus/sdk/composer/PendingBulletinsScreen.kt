@@ -253,7 +253,7 @@ private fun PendingRow(item: PendingSubmission, onTap: () -> Unit) {
             SubmissionState.failed -> Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Filled.ReportProblem, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.size(6.dp))
-                val label = item.lastError?.let { friendlyLastError(it) } ?: "Submission failed."
+                val label = item.lastError ?: "Submission failed."
                 Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             }
         }

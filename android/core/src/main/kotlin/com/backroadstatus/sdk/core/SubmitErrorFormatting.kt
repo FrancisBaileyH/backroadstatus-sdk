@@ -1,6 +1,5 @@
-package com.backroadstatus.sdk.composer
+package com.backroadstatus.sdk.core
 
-import com.backroadstatus.sdk.core.BackroadStatusError
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -9,8 +8,9 @@ import kotlinx.serialization.json.jsonPrimitive
 
 /**
  * Turns a raw submit-time error into something the user can act on. Shared
- * between the composer's inline error card and the Pending Bulletins row
- * subtitle so both surfaces describe the same failure in the same words.
+ * between the composer's inline error card, the Pending Bulletins row
+ * subtitle, and the submission queue's stored `lastError` so every surface
+ * describes the same failure in the same words.
  *
  * API error bodies are usually JSON like `{"detail": "..."}` — pull that
  * out; fall back to a status-code-based message, then the raw message.
@@ -31,17 +31,6 @@ fun friendlySubmitError(error: Throwable): String {
     if (error is BackroadStatusError.SimulatedOffline) return "You're offline."
     if (error is BackroadStatusError) return error.message ?: error.localizedMessage ?: "Unknown error."
     return error.localizedMessage ?: error.message ?: "Unknown error."
-}
-
-/**
- * Same contract as [friendlySubmitError], but for a previously-stored
- * `lastError` string pulled off a queued/failed submission. We don't have
- * the original [Throwable] by then, so we do a lightweight JSON probe and
- * otherwise return the string verbatim.
- */
-fun friendlyLastError(raw: String): String {
-    extractErrorDetail(raw)?.takeIf { it.isNotEmpty() }?.let { return it }
-    return raw
 }
 
 private val probingJson = Json { ignoreUnknownKeys = true }

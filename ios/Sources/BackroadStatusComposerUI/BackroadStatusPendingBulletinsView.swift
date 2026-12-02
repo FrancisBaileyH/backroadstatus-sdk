@@ -208,7 +208,7 @@ public struct BackroadStatusPendingBulletinsView<Map: View>: View {
 
     private func failedLabel(_ pending: PendingSubmission) -> String {
         if let err = pending.lastError, !err.isEmpty {
-            return friendlyLastError(err)
+            return err
         }
         return "Submission failed."
     }

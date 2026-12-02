@@ -315,7 +315,7 @@ class SubmissionQueue internal constructor(
                 )
                 updated = updated.copy(
                     state = if (retryable) SubmissionState.queued else SubmissionState.failed,
-                    lastError = t.message,
+                    lastError = friendlySubmitError(t),
                     queuedPhotos = photos,
                 )
                 persistUnreferencedPhotos(updated, memoryPhotos)
@@ -344,7 +344,7 @@ class SubmissionQueue internal constructor(
             )
             updated = updated.copy(
                 state = if (retryable) SubmissionState.queued else SubmissionState.failed,
-                lastError = t.message,
+                lastError = friendlySubmitError(t),
             )
             saveToDisk(updated)
             reloadPending()
