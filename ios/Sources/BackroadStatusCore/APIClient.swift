@@ -18,58 +18,50 @@ final class APIClient {
         self.encoder = JSONEncoder()
     }
 
-    /// Fetches canonical geometry for every road intersecting the given
-    /// slippy-map tile at `z`. The server returns a flat GeoJSON
-    /// FeatureCollection — same shape as `/paths/{id}` but with multiple
-    /// road geometries and their Point road-features intermixed. Point
-    /// features carry a `pathId` property that identifies their parent
-    /// road; we partition on that and feed one bundle at a time into the
-    /// shared per-road decoder.
-    func bulkPaths(issuer: URL, tokenProvider: TokenProvider, z: Int, x: Int, y: Int) async throws -> [RoadDetail] {
-        let url = integrationsV1(issuer: issuer)
-            .appendingPathComponent("paths")
-            .appendingPathComponent("geometry")
-            .appendingPathComponent("\(z)")
-            .appendingPathComponent("\(x)")
-            .appendingPathComponent("\(y).json")
+    /// Streams canonical geometry for every road inside `bounds` from the
+    /// server's NDJSON endpoint, invoking `onRoad` as each line is parsed.
+    /// One line per road, same shape as `/paths/{id}`. A dropped connection
+    /// mid-stream aborts with the partial state already in the caller's
+    /// callback — there is no server-side resume cursor.
+    func streamPathsGeometry(
+        issuer: URL,
+        tokenProvider: TokenProvider,
+        bounds: GeographicBounds,
+        onRoad: @Sendable (RoadDetail) async -> Void
+    ) async throws {
+        let bbox = "\(bounds.westLongitude),\(bounds.southLatitude),\(bounds.eastLongitude),\(bounds.northLatitude)"
+        var components = URLComponents(url: integrationsV1(issuer: issuer).appendingPathComponent("paths/geometry.ndjson"), resolvingAgainstBaseURL: false)!
+        components.queryItems = [URLQueryItem(name: "bbox", value: bbox)]
+        let url = components.url!
 
-        let (data, http) = try await fetchWithAuthRetry(tokenProvider: tokenProvider) { token in
+        let (bytes, http) = try await streamWithAuthRetry(tokenProvider: tokenProvider) { token in
             var req = URLRequest(url: url)
             req.httpMethod = "GET"
-            self.applyCommonHeaders(&req, token: token)
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.setValue("application/x-ndjson", forHTTPHeaderField: "Accept")
             return req
         }
 
         guard (200..<300).contains(http.statusCode) else {
-            let body = String(data: data, encoding: .utf8) ?? "<non-UTF8 body>"
-            throw BackroadStatusError.apiError(status: http.statusCode, body: body)
+            // Drain the (likely small) error body for the message.
+            var body = Data()
+            for try await byte in bytes { body.append(byte) }
+            let text = String(data: body, encoding: .utf8) ?? "<non-UTF8 body>"
+            throw BackroadStatusError.apiError(status: http.statusCode, body: text)
         }
 
-        let dto = try decoder.decode(RoadFeatureCollectionDTO.self, from: data)
-        return Self.decodeRoads(from: dto.features)
-    }
-
-    /// Groups a flat bulk-response feature list into per-road bundles
-    /// (road geometry + its Point features) and decodes each as a
-    /// `RoadDetail`. Features whose owning road is missing from the
-    /// response are dropped.
-    static func decodeRoads(from features: [RoadFeatureCollectionDTO.FeatureDTO]) -> [RoadDetail] {
-        var featuresByRoad: [String: [RoadFeatureCollectionDTO.FeatureDTO]] = [:]
-        for feature in features {
-            let roadId: String?
-            switch feature.geometry.type {
-            case "LineString", "MultiLineString":
-                roadId = feature.properties.id
-            case "Point":
-                roadId = feature.properties.pathId
-            default:
-                roadId = nil
+        for try await line in bytes.lines {
+            if line.isEmpty { continue }
+            guard let lineData = line.data(using: .utf8) else { continue }
+            let dto: RoadFeatureCollectionDTO
+            do {
+                dto = try decoder.decode(RoadFeatureCollectionDTO.self, from: lineData)
+            } catch {
+                print("[BackroadStatus] NDJSON line decode failed: \(error); preview: \(line.prefix(200))")
+                continue
             }
-            guard let id = roadId else { continue }
-            featuresByRoad[id, default: []].append(feature)
-        }
-        return featuresByRoad.compactMap { id, bundle in
-            decodeRoad(from: bundle, fallbackId: id)
+            guard let road = Self.decodeRoad(from: dto.features, fallbackId: "") else { continue }
+            await onRoad(road)
         }
     }
 
@@ -311,6 +303,38 @@ final class APIClient {
                 body: "Decode failed: \(error). Body preview: \(preview)"
             )
         }
+    }
+
+    /// Streaming counterpart to `fetchWithAuthRetry`: returns the open
+    /// byte stream + response without reading the body, so the caller can
+    /// consume it incrementally. Same 401-retry policy — but the retry
+    /// can only fire on the response headers; a 401 arriving in the
+    /// middle of a stream isn't physically possible.
+    private func streamWithAuthRetry(
+        tokenProvider: TokenProvider,
+        makeRequest: (String) -> URLRequest
+    ) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
+        if BackroadStatus.simulateOffline {
+            throw BackroadStatusError.simulatedOffline
+        }
+        let firstToken = try await tokenProvider(false)
+        let firstReq = makeRequest(firstToken)
+        let (firstBytes, firstResp) = try await session.bytes(for: firstReq)
+        guard let firstHttp = firstResp as? HTTPURLResponse else {
+            throw BackroadStatusError.apiError(status: -1, body: nil)
+        }
+        guard firstHttp.statusCode == 401 else {
+            return (firstBytes, firstHttp)
+        }
+
+        print("[BackroadStatus] 401 \(firstReq.url?.absoluteString ?? "?") — forcing token refresh and retrying once")
+        let refreshedToken = try await tokenProvider(true)
+        let retryReq = makeRequest(refreshedToken)
+        let (retryBytes, retryResp) = try await session.bytes(for: retryReq)
+        guard let retryHttp = retryResp as? HTTPURLResponse else {
+            throw BackroadStatusError.apiError(status: -1, body: nil)
+        }
+        return (retryBytes, retryHttp)
     }
 
     /// Builds a request with the current access token and runs it; if the

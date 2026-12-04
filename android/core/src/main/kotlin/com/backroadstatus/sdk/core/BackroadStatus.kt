@@ -109,13 +109,11 @@ class BackroadStatus private constructor() {
     fun cachedRoad(id: String): RoadDetail? = GeometryStore.sharedOrNull()?.road(id)
 
     /**
-     * Fetches canonical road geometry for every road inside [bounds] by
-     * walking the slippy-map tiles at [zoom] and hitting
-     * `/api/paths/bulk/{z}/{x}/{y}.json` for each. Roads are stored in the
-     * on-disk cache, keyed by road id, and are then served by [cachedRoad] —
-     * call this alongside your MapLibre offline pack download so the
-     * composer has full-resolution geometry when the user taps a road
-     * offline.
+     * Streams canonical road geometry for every road inside [bounds] from
+     * `/api/integrations/v1/paths/geometry.ndjson` and stores each in the
+     * on-disk cache, keyed by road id, then served by [cachedRoad] — call
+     * this alongside your MapLibre offline pack download so the composer
+     * has full-resolution geometry when the user taps a road offline.
      *
      * The bulk endpoint returns unsimplified canonical geometry, so
      * condition-rating points produced from cached coords match the
@@ -127,11 +125,10 @@ class BackroadStatus private constructor() {
     suspend fun downloadGeometry(
         context: Context,
         bounds: GeographicBounds,
-        zoom: Int = GeometryDownloader.defaultZoom,
         onProgress: (GeometryDownloader.Progress) -> Unit = {},
     ) {
         requireConfig()
-        GeometryDownloader().download(context, bounds, zoom, onProgress = onProgress)
+        GeometryDownloader().download(context, bounds, onProgress = onProgress)
     }
 
     /**

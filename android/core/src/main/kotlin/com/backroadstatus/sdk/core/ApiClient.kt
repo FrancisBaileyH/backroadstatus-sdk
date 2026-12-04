@@ -50,32 +50,44 @@ internal class ApiClient(
     }
 
     /**
-     * Fetches canonical geometry for every road intersecting the given
-     * slippy-map tile at `z`. The server returns a flat GeoJSON
-     * FeatureCollection — same shape as `/paths/{id}` but with multiple
-     * road geometries and their Point road-features intermixed.
+     * Streams canonical geometry for every road inside [bounds] from the
+     * server's NDJSON endpoint, invoking [onRoad] as each line is parsed.
+     * One line per road, same shape as `/paths/{id}`. A dropped connection
+     * mid-stream aborts with the partial state already in the caller's
+     * callback — there is no server-side resume cursor.
      */
-    suspend fun bulkPaths(
+    suspend fun streamPathsGeometry(
         issuer: String,
         tokenProvider: TokenProvider,
-        z: Int,
-        x: Int,
-        y: Int,
-    ): List<RoadDetail> {
-        val url = integrationsV1(issuer) + "/paths/geometry/$z/$x/$y.json"
-        val (bodyString, http) = fetchWithAuthRetry(tokenProvider) { token ->
+        bounds: GeographicBounds,
+        onRoad: suspend (RoadDetail) -> Unit,
+    ) {
+        val bbox = "${bounds.westLongitude},${bounds.southLatitude}," +
+            "${bounds.eastLongitude},${bounds.northLatitude}"
+        val url = "${integrationsV1(issuer)}/paths/geometry.ndjson?bbox=$bbox"
+        val response = streamWithAuthRetry(tokenProvider) { token ->
             Request.Builder()
                 .url(url)
                 .get()
-                .applyCommonHeaders(token)
+                .header("Authorization", "Bearer $token")
+                .header("Accept", "application/x-ndjson")
                 .build()
         }
-        if (!http.isSuccessful) {
-            throw BackroadStatusError.ApiError(http.code, bodyString)
+        response.use { resp ->
+            if (!resp.isSuccessful) {
+                val body = resp.body?.string().orEmpty()
+                throw BackroadStatusError.ApiError(resp.code, body)
+            }
+            val source = resp.body?.source() ?: return
+            while (true) {
+                val line = source.readUtf8Line() ?: break
+                if (line.isBlank()) continue
+                val root = json.parseToJsonElement(line).jsonObject
+                val features = root["features"]?.jsonArray ?: continue
+                val road = decodeRoad(features, fallbackId = "") ?: continue
+                onRoad(road)
+            }
         }
-        val root = json.parseToJsonElement(bodyString).jsonObject
-        val features = root["features"]?.jsonArray ?: JsonArray(emptyList())
-        return decodeRoads(features)
     }
 
     suspend fun me(tokenProvider: TokenProvider, issuer: String): MeResponse {
@@ -219,6 +231,49 @@ internal class ApiClient(
         return execute(retryReq)
     }
 
+    /**
+     * Streaming counterpart to [fetchWithAuthRetry]: returns the open
+     * [Response] without consuming the body, so the caller can read the
+     * body incrementally. Same 401-retry policy — but the retry can only
+     * fire on the response headers; a 401 arriving in the middle of a
+     * stream isn't physically possible.
+     */
+    private suspend fun streamWithAuthRetry(
+        tokenProvider: TokenProvider,
+        makeRequest: (String) -> Request,
+    ): Response {
+        if (BackroadStatus.simulateOffline) {
+            throw BackroadStatusError.SimulatedOffline
+        }
+        val firstToken = tokenProvider(false)
+        val firstReq = makeRequest(firstToken)
+        val firstResp = executeStream(firstReq)
+        if (firstResp.code != 401) return firstResp
+
+        Log.i(TAG, "401 ${firstReq.url} — forcing token refresh and retrying once")
+        firstResp.close()
+        val refreshedToken = tokenProvider(true)
+        val retryReq = makeRequest(refreshedToken)
+        return executeStream(retryReq)
+    }
+
+    private suspend fun executeStream(request: Request): Response =
+        withContext(Dispatchers.IO) {
+            suspendCancellableCoroutine { cont ->
+                val call = client.newCall(request)
+                cont.invokeOnCancellation { call.cancel() }
+                call.enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        cont.resumeWithException(e)
+                    }
+
+                    override fun onResponse(call: Call, response: Response) {
+                        cont.resume(response)
+                    }
+                })
+            }
+        }
+
     private suspend fun execute(request: Request): Pair<String, Response> =
         withContext(Dispatchers.IO) {
             val response = suspendCancellableCoroutine<Response> { cont ->
@@ -262,36 +317,11 @@ internal class ApiClient(
     // MARK: GeoJSON FeatureCollection decoding
 
     /**
-     * Groups a flat bulk-response feature list into per-road bundles
-     * (road geometry + its Point features) and decodes each as a
-     * [RoadDetail]. Features whose owning road is missing from the
-     * response are dropped.
-     */
-    internal fun decodeRoads(features: JsonArray): List<RoadDetail> {
-        val featuresByRoad = linkedMapOf<String, MutableList<JsonObject>>()
-        for (f in features) {
-            val feature = f.jsonObject
-            val geometry = feature["geometry"]?.jsonObject ?: continue
-            val properties = feature["properties"]?.jsonObject ?: JsonObject(emptyMap())
-            val type = geometry["type"]?.jsonPrimitive?.contentOrNull
-            val roadId = when (type) {
-                "LineString", "MultiLineString" -> properties["id"]?.jsonPrimitive?.contentOrNull
-                "Point" -> properties["pathId"]?.jsonPrimitive?.contentOrNull
-                else -> null
-            } ?: continue
-            featuresByRoad.getOrPut(roadId) { ArrayList() }.add(feature)
-        }
-        return featuresByRoad.mapNotNull { (id, bundle) ->
-            decodeRoad(JsonArray(bundle), fallbackId = id)
-        }
-    }
-
-    /**
-     * Turns a per-road slice of GeoJSON features (one MultiLineString /
+     * Turns a FeatureCollection's feature list (one MultiLineString /
      * LineString plus any Point road-features belonging to the same road)
      * into a [RoadDetail]. Returns null if there's no road geometry in the
-     * slice — callers decide whether that's an error (single-road
-     * endpoint) or something to skip (bulk endpoint).
+     * features — callers decide whether that's an error (single-road
+     * endpoint) or something to skip (streaming endpoint).
      */
     internal fun decodeRoad(features: JsonArray, fallbackId: String): RoadDetail? {
         val roadFeature = features.firstOrNull { el ->

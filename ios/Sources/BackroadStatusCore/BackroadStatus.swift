@@ -124,13 +124,12 @@ public final class BackroadStatus {
         GeometryStore.shared.road(id: id)
     }
 
-    /// Fetches canonical road geometry for every road inside `bounds` by
-    /// walking the slippy-map tiles at `zoom` and hitting
-    /// `/api/paths/bulk/{z}/{x}/{y}.json` for each. Roads are stored in the
-    /// on-disk cache, keyed by road id, and are then served by
+    /// Streams canonical road geometry for every road inside `bounds`
+    /// from `/api/integrations/v1/paths/geometry.ndjson` and writes each
+    /// into the on-disk cache, keyed by road id, then served by
     /// ``cachedRoad(id:)`` — call this alongside your MLN offline pack
-    /// download so the composer has full-resolution geometry when the user
-    /// taps a road offline.
+    /// download so the composer has full-resolution geometry when the
+    /// user taps a road offline.
     ///
     /// The bulk endpoint returns unsimplified canonical geometry, so
     /// condition-rating points produced from cached coords match the
@@ -140,11 +139,10 @@ public final class BackroadStatus {
     /// `onProgress` fires off the main thread; hop to main to update UI.
     public func downloadGeometry(
         bounds: GeographicBounds,
-        zoom: Int = GeometryDownloader.defaultZoom,
         onProgress: @Sendable @escaping (GeometryDownloader.Progress) -> Void = { _ in }
     ) async throws {
         _ = try requireConfig()
-        try await GeometryDownloader().download(bounds: bounds, zoom: zoom, onProgress: onProgress)
+        try await GeometryDownloader().download(bounds: bounds, onProgress: onProgress)
     }
 
     /// Uploads raw image bytes as a draft photo. The returned `reference` is
