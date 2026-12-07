@@ -436,7 +436,7 @@ struct ReportComposerView<Map: View>: View {
                             styleURL: mapStyleURL,
                             onReady: { [weak mapDriver] provider in
                                 mapDriver?.attach(provider: provider, pathId: roadId)
-                                mapDriver?.updateCoordinates(geometry.coordinates, conditions: roadConditions)
+                                mapDriver?.updateCoordinates(geometry.coordinates, conditions: previewConditions)
                                 mapDriver?.updateSliderMarkers(sliderMarkers)
                                 mapDriver?.updateCreatedFeatureMarkers(createdFeatureMarkers)
                                 // Surface the native user-location puck so
@@ -447,10 +447,10 @@ struct ReportComposerView<Map: View>: View {
                             }
                         ))
                         .frame(width: geo.size.width, height: geo.size.height * 0.5)
-                        .onChange(of: geometry.coordinates) { newCoords in
-                            mapDriver.updateCoordinates(newCoords, conditions: roadConditions)
+                        .onChange(of: geometry.coordinates) { _ in
+                            mapDriver.updateCoordinates(geometry.coordinates, conditions: previewConditions)
                         }
-                        .onChange(of: roadConditions) { newConditions in
+                        .onChange(of: previewConditions) { newConditions in
                             mapDriver.updateCoordinates(geometry.coordinates, conditions: newConditions)
                         }
                         .onChange(of: sliderMarkers) { newMarkers in
@@ -576,6 +576,38 @@ struct ReportComposerView<Map: View>: View {
     }
 
     // MARK: Map markers
+
+    /// Server conditions merged with the user's live slider state so the
+    /// focused-path overlay reflects their in-progress edits. Verify mode
+    /// doesn't edit conditions, so it falls through to the server set.
+    /// See `ComposerMapLayers.mergeConditionsForPreview` for the semantics.
+    private var previewConditions: [RoadConditionPoint] {
+        guard hasGeometry, !verifyMode else { return roadConditions }
+        return ComposerMapLayers.mergeConditionsForPreview(
+            existing: roadConditions,
+            updated: sliderConditionPoints,
+            coords: geometry.coordinates
+        )
+    }
+
+    /// Slider state projected into the same `RoadConditionPoint` shape the
+    /// server emits, so the merge compares apples to apples. Same leading-
+    /// UNKNOWN rule as `buildConditionRatings` — a non-UNKNOWN first entry
+    /// with `startStep > 0` implies an UNKNOWN stretch from road-start up
+    /// to `startStep`.
+    private var sliderConditionPoints: [RoadConditionPoint] {
+        guard hasGeometry, !conditions.isEmpty else { return [] }
+        var points: [RoadConditionPoint] = []
+        let firstIsUnknown = conditions.first?.condition == .unknown
+        if startStep > 0, !firstIsUnknown, let startCoord = coord(atStep: Int(startStep)) {
+            points.append(RoadConditionPoint(point: startCoord, condition: Condition.unknown.rawValue))
+        }
+        for entry in conditions {
+            guard let c = coord(atStep: Int(entry.step)) else { continue }
+            points.append(RoadConditionPoint(point: c, condition: entry.condition.rawValue))
+        }
+        return points
+    }
 
     /// Mirrors `setSliderMarker(...)` in condition-slider.js: one marker per
     /// condition handle, plus a start marker colored with the first

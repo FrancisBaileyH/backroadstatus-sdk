@@ -315,6 +315,44 @@ enum ComposerMapLayers {
         ]
     }
 
+    // MARK: - Preview merge
+
+    /// Client-side analog of `PathBulletinService.mergeConditionsForPreview`
+    /// on the server. Used while the user drags condition sliders so the
+    /// focused-road overlay recolors immediately without a round-trip —
+    /// critical for offline composing where the preview endpoint isn't
+    /// reachable.
+    ///
+    /// The server form filters existing entries by `updatedAt` first, then
+    /// by `distanceMarker`. Client-side we're only ever merging one fresh
+    /// snapshot against the server's record, so the timestamp filter is a
+    /// no-op and the merge collapses to:
+    ///   1. The new slider conditions, ordered along the road
+    ///   2. Plus any existing conditions whose coord sits strictly past the
+    ///      last slider handle (the user's slider "owns" everything from
+    ///      road-start through its last handle)
+    ///
+    /// Distance comparison is by coord index into `coords`, which assumes
+    /// both lists' `point`s are canonical coords from the same road
+    /// geometry (true today — `buildConditionRatings` pulls from
+    /// `geometry.coordinates`). Points not found in `coords` sort to the
+    /// end and are kept in whichever list they came from.
+    static func mergeConditionsForPreview(
+        existing: [RoadConditionPoint],
+        updated: [RoadConditionPoint],
+        coords: [[Double]]
+    ) -> [RoadConditionPoint] {
+        guard !updated.isEmpty else { return existing }
+        let index: ([Double]) -> Int = { point in
+            coords.firstIndex(where: { $0 == point }) ?? Int.max
+        }
+        let orderedUpdated = updated.sorted { index($0.point) < index($1.point) }
+        let orderedExisting = existing.sorted { index($0.point) < index($1.point) }
+        let lastUpdatedIdx = index(orderedUpdated.last!.point)
+        let beyond = orderedExisting.filter { index($0.point) > lastUpdatedIdx }
+        return orderedUpdated + beyond
+    }
+
     // MARK: - Segment construction
 
     private struct ConditionSegment {

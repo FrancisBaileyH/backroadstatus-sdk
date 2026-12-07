@@ -222,6 +222,24 @@ fun BackroadStatusReportScreen(
         createdFeatures.map { PlacedFeatureMarker(it.id, it.type.wire, it.position) }
     }
 
+    // Server conditions merged with the user's live slider state so the
+    // focused-path overlay reflects their in-progress edits. Verify mode
+    // doesn't edit conditions, so it falls through to the server set.
+    // See `ComposerMapLayers.mergeConditionsForPreview` for the semantics.
+    val previewConditions: List<RoadConditionPoint> = remember(
+        hasGeometry, verifyMode, conditions.toList(), startStep, geometry.coordinates, roadConditions,
+    ) {
+        if (!hasGeometry || verifyMode) {
+            roadConditions
+        } else {
+            ComposerMapLayers.mergeConditionsForPreview(
+                existing = roadConditions,
+                updated = buildSliderConditionPoints(geometry.coordinates, conditions, startStep),
+                coords = geometry.coordinates,
+            )
+        }
+    }
+
     // --- Submission queue (observed) ---
     val queueState = remember { mutableStateOf<SubmissionQueue?>(null) }
     LaunchedEffect(Unit) { queueState.value = SubmissionQueue.shared(context) }
@@ -310,8 +328,8 @@ fun BackroadStatusReportScreen(
     }
 
     // --- Push data into the map driver on changes ---
-    LaunchedEffect(geometry.coordinates, roadConditions) {
-        mapDriver.updateCoordinates(geometry.coordinates, roadConditions)
+    LaunchedEffect(geometry.coordinates, previewConditions) {
+        mapDriver.updateCoordinates(geometry.coordinates, previewConditions)
     }
     LaunchedEffect(sliderMarkers) { mapDriver.updateSliderMarkers(sliderMarkers) }
     LaunchedEffect(createdFeatureMarkers) { mapDriver.updateCreatedFeatureMarkers(createdFeatureMarkers) }
@@ -514,7 +532,7 @@ fun BackroadStatusReportScreen(
                             styleUrl = mapStyleUrl,
                             onReady = { provider ->
                                 mapDriver.attach(provider, pathId = currentRoadId)
-                                mapDriver.updateCoordinates(geometry.coordinates, roadConditions)
+                                mapDriver.updateCoordinates(geometry.coordinates, previewConditions)
                                 mapDriver.updateSliderMarkers(sliderMarkers)
                                 mapDriver.updateCreatedFeatureMarkers(createdFeatureMarkers)
                                 // Surface the native user-location puck so
@@ -1764,6 +1782,34 @@ private suspend fun submit(
     } finally {
         setBusy(false)
     }
+}
+
+/**
+ * Slider state projected into the same `RoadConditionPoint` shape the
+ * server emits, so `mergeConditionsForPreview` compares apples to apples.
+ * Same leading-UNKNOWN rule as [buildConditionRatings] — a non-UNKNOWN
+ * first entry with `startStep > 0` implies an UNKNOWN stretch from
+ * road-start up to `startStep`.
+ */
+private fun buildSliderConditionPoints(
+    coordinates: List<List<Double>>,
+    conditions: List<ConditionEntry>,
+    startStep: Float,
+): List<RoadConditionPoint> {
+    if (coordinates.size < 2 || conditions.isEmpty()) return emptyList()
+    val points = ArrayList<RoadConditionPoint>()
+    val firstIsUnknown = conditions.first().condition == Condition.UNKNOWN
+    if (startStep > 0f && !firstIsUnknown) {
+        coordAtStep(coordinates, startStep.toInt())?.let {
+            points.add(RoadConditionPoint(point = it, condition = Condition.UNKNOWN.wire))
+        }
+    }
+    for (entry in conditions) {
+        coordAtStep(coordinates, entry.step.toInt())?.let {
+            points.add(RoadConditionPoint(point = it, condition = entry.condition.wire))
+        }
+    }
+    return points
 }
 
 private fun buildConditionRatings(
