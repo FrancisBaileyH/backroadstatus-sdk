@@ -30,6 +30,14 @@ Pick **one** map-SDK adapter (`MapLibreUI` or `MapboxUI`) based on what the rest
 - A registered OAuth client on backroadstatus.com (see [Server setup](#server-setup))
 - One of: MapLibre Native 7+, or Mapbox Maps SDK iOS 11+ (with an access token)
 
+### Location permission
+
+The composer shows the device's current location on the preview map so users can see where they are while writing a report. Add the following key to your app target's **Info.plist**:
+
+- `NSLocationWhenInUseUsageDescription` (Privacy — Location When In Use Usage Description) — a short sentence shown in the permission prompt, e.g. *"Shows your location on the map so you can see where you are while writing a road report."*
+
+The composer never tracks location to disk or in the background, so `NSLocationAlwaysAndWhenInUseUsageDescription` is not required. If the user declines or the key is absent, the composer still works — the puck is simply not shown.
+
 ### Install (Swift Package Manager)
 
 In Xcode: **File → Add Package Dependencies…** and paste:
@@ -252,6 +260,18 @@ dependencies {
 ```
 
 The Mapbox module expects `MAPBOX_DOWNLOADS_TOKEN` in `~/.gradle/gradle.properties` for the Mapbox Maven repo (same as the official Android quickstart).
+
+### Location permission
+
+The composer shows the device's current location on the preview map so users can see where they are while writing a report. Declare the permission in your app's **AndroidManifest.xml**:
+
+```xml
+<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+<!-- or, if coarse accuracy is enough: -->
+<uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+```
+
+Request the runtime permission before presenting the composer — e.g. with `rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission())`. The composer no-ops the puck silently when neither permission is granted, so it still works without location access; it just won't draw the dot.
 
 ### Configure
 

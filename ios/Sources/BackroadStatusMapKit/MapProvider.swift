@@ -84,6 +84,18 @@ public protocol MapProvider: AnyObject {
     /// Fires on taps with the tapped geographic coordinate.
     var onTap: ((Coordinate) -> Void)? { get set }
 
+    // MARK: - User location
+
+    /// Shows / hides the map SDK's native user-location indicator. Adapters
+    /// delegate to `MLNMapView.showsUserLocation` / Mapbox's 2D puck and
+    /// leave camera tracking at its default ("none") so the indicator
+    /// appears without altering the composer's road-focused viewport.
+    ///
+    /// The host app is responsible for the Info.plist usage description and
+    /// for having requested location authorization; adapters no-op silently
+    /// when permission hasn't been granted.
+    func setUserLocationEnabled(_ enabled: Bool)
+
     // MARK: - Annotations (image-based, cross-SDK)
 
     /// Adds or replaces an annotation by id. Adapters typically render these

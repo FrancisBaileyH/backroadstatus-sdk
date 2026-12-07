@@ -100,6 +100,20 @@ interface MapProvider {
     /** Fires on taps with the tapped geographic coordinate. */
     var onTap: ((Coordinate) -> Unit)?
 
+    // User location
+
+    /**
+     * Shows / hides the map SDK's native user-location indicator. Adapters
+     * delegate to MapLibre's `LocationComponent` / Mapbox's 2D puck with
+     * `cameraMode = NONE`, so the indicator appears without altering the
+     * composer's road-focused viewport.
+     *
+     * The host app is responsible for declaring the location permission in
+     * its manifest and requesting it at runtime; adapters no-op silently
+     * when permission hasn't been granted.
+     */
+    fun setUserLocationEnabled(enabled: Boolean)
+
     // Annotations (image-based, cross-SDK)
 
     /**

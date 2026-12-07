@@ -188,6 +188,15 @@ public final class MapboxMapProvider: NSObject, MapProvider {
         onTap(Coordinate(longitude: coord.longitude, latitude: coord.latitude))
     }
 
+    // MARK: - User location
+
+    public func setUserLocationEnabled(_ enabled: Bool) {
+        guard let mapView else { return }
+        // 2D puck is the lightweight default; nil tears it down. We don't
+        // touch `mapView.viewport` so the camera stays on the road.
+        mapView.location.options.puckType = enabled ? .puck2D() : nil
+    }
+
     // MARK: - Annotations (image-based via PointAnnotationManager)
 
     public func addAnnotation(_ annotation: BackroadStatusMapKit.Annotation) {

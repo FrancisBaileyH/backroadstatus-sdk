@@ -22,6 +22,7 @@ import com.mapbox.maps.plugin.annotation.generated.PointAnnotationManager
 import com.mapbox.maps.plugin.annotation.generated.PointAnnotationOptions
 import com.mapbox.maps.plugin.annotation.generated.createPointAnnotationManager
 import com.mapbox.maps.plugin.gestures.gestures
+import com.mapbox.maps.plugin.locationcomponent.location
 import kotlinx.coroutines.CompletableDeferred
 import org.json.JSONArray
 import org.json.JSONObject
@@ -168,6 +169,15 @@ class MapboxMapProvider(
         val cam = mapboxMap.cameraForCoordinateBounds(mbxBounds, insets)
         if (animated) mapView.camera.easeTo(cam, MapAnimationOptions.mapAnimationOptions { duration(300) })
         else mapboxMap.setCamera(cam)
+    }
+
+    // --- User location ---
+
+    override fun setUserLocationEnabled(enabled: Boolean) {
+        // Default 2D puck. Mapbox v11 no-ops when location permission isn't
+        // granted; we don't guard explicitly. Camera stays wherever it is —
+        // we're not enabling a viewport plugin.
+        mapView.location.updateSettings { this.enabled = enabled }
     }
 
     // --- Annotations ---

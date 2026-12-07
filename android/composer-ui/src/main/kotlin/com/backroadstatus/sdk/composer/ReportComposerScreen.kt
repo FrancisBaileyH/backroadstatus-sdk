@@ -517,6 +517,11 @@ fun BackroadStatusReportScreen(
                                 mapDriver.updateCoordinates(geometry.coordinates, roadConditions)
                                 mapDriver.updateSliderMarkers(sliderMarkers)
                                 mapDriver.updateCreatedFeatureMarkers(createdFeatureMarkers)
+                                // Surface the native user-location puck so
+                                // the user can orient themselves while
+                                // picking conditions. Camera stays on the
+                                // road — the puck is display-only.
+                                provider.setUserLocationEnabled(true)
                             },
                         ),
                     )

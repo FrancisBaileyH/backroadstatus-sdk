@@ -439,6 +439,11 @@ struct ReportComposerView<Map: View>: View {
                                 mapDriver?.updateCoordinates(geometry.coordinates, conditions: roadConditions)
                                 mapDriver?.updateSliderMarkers(sliderMarkers)
                                 mapDriver?.updateCreatedFeatureMarkers(createdFeatureMarkers)
+                                // Surface the native user-location puck so
+                                // the user can orient themselves while
+                                // picking conditions. Camera stays on the
+                                // road — the puck is display-only.
+                                provider.setUserLocationEnabled(true)
                             }
                         ))
                         .frame(width: geo.size.width, height: geo.size.height * 0.5)

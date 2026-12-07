@@ -319,6 +319,15 @@ public final class MapLibreMapProvider: NSObject, MapProvider, MLNMapViewDelegat
         onTap(Coordinate(longitude: coord.longitude, latitude: coord.latitude))
     }
 
+    // MARK: - User location
+
+    public func setUserLocationEnabled(_ enabled: Bool) {
+        guard let mapView else { return }
+        // Leave `userTrackingMode` alone — the composer wants the dot
+        // visible, not the camera locked to it.
+        mapView.showsUserLocation = enabled
+    }
+
     // MARK: - Annotations (image-based via MLNAnnotationImage)
 
     public func addAnnotation(_ annotation: Annotation) {

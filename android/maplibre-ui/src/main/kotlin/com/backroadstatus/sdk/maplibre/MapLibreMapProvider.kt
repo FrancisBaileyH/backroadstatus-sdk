@@ -1,9 +1,13 @@
 package com.backroadstatus.sdk.maplibre
 
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.PointF
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.core.content.ContextCompat
 import com.backroadstatus.sdk.mapkit.Annotation
 import com.backroadstatus.sdk.mapkit.BoundingBox
 import com.backroadstatus.sdk.mapkit.Coordinate
@@ -15,6 +19,9 @@ import org.json.JSONObject
 import org.maplibre.android.camera.CameraUpdateFactory
 import org.maplibre.android.geometry.LatLng
 import org.maplibre.android.geometry.LatLngBounds
+import org.maplibre.android.location.LocationComponentActivationOptions
+import org.maplibre.android.location.modes.CameraMode
+import org.maplibre.android.location.modes.RenderMode
 import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.Style
@@ -47,6 +54,9 @@ class MapLibreMapProvider(
     private var styleLoadedInternal = false
     private val annotationFeatures: MutableMap<String, AnnotationState> = linkedMapOf()
     private val pendingImages: MutableMap<String, Bitmap> = mutableMapOf()
+    /** Latest requested user-location state. Reapplied on each style load
+     *  since LocationComponent is bound to the current `Style`. */
+    private var userLocationRequested: Boolean = false
 
     override var onStyleLoaded: (() -> Unit)? = null
     override var onTap: ((Coordinate) -> Unit)? = null
@@ -68,6 +78,8 @@ class MapLibreMapProvider(
             styleLoadedInternal = true
             // Install annotation layer scaffolding (idempotent).
             ensureAnnotationScaffolding(style)
+            // Re-activate LocationComponent against the new Style.
+            applyUserLocation()
             onStyleLoaded?.invoke()
             deferred.complete(Unit)
         }
@@ -200,6 +212,48 @@ class MapLibreMapProvider(
             padding.left.toInt(), padding.top.toInt(), padding.right.toInt(), padding.bottom.toInt(),
         )
         if (animated) mapLibreMap.animateCamera(update) else mapLibreMap.moveCamera(update)
+    }
+
+    // --- User location ---
+
+    override fun setUserLocationEnabled(enabled: Boolean) {
+        userLocationRequested = enabled
+        applyUserLocation()
+    }
+
+    /**
+     * Activates (once per style) and toggles the MapLibre LocationComponent.
+     * Silently bails when the host hasn't granted location permission —
+     * the LocationComponent throws SecurityException otherwise, and the
+     * composer treats user location as a nice-to-have, not a requirement.
+     */
+    @SuppressLint("MissingPermission")
+    private fun applyUserLocation() {
+        val style = styleRef ?: return
+        if (!hasLocationPermission()) return
+        val lc = mapLibreMap.locationComponent
+        try {
+            if (!lc.isLocationComponentActivated) {
+                lc.activateLocationComponent(
+                    LocationComponentActivationOptions.builder(mapView.context, style)
+                        .useDefaultLocationEngine(true)
+                        .build()
+                )
+            }
+            lc.isLocationComponentEnabled = userLocationRequested
+            // Display-only: don't move the camera when the dot updates.
+            lc.cameraMode = CameraMode.NONE
+            lc.renderMode = RenderMode.NORMAL
+        } catch (_: SecurityException) {
+            // Permission revoked between the check above and the call.
+        }
+    }
+
+    private fun hasLocationPermission(): Boolean {
+        val ctx = mapView.context
+        val fine = ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_FINE_LOCATION)
+        val coarse = ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_COARSE_LOCATION)
+        return fine == PackageManager.PERMISSION_GRANTED || coarse == PackageManager.PERMISSION_GRANTED
     }
 
     // --- Annotations ---
