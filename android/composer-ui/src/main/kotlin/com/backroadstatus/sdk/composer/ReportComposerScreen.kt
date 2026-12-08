@@ -444,7 +444,7 @@ fun BackroadStatusReportScreen(
         }
     }
 
-    val startCameraCapture: () -> Unit = launch@{
+    val startCameraCapture: () -> Unit = capture@{
         val dir = File(context.cacheDir, "CameraCaptures").apply { mkdirs() }
         val file = File(dir, "capture-${UUID.randomUUID()}.jpg")
         val uri = runCatching {
@@ -455,7 +455,7 @@ fun BackroadStatusReportScreen(
             )
         }.getOrElse { t ->
             Log.w("Composer", "FileProvider lookup failed, is the manifest merge wired up? ${t.message}")
-            return@launch
+            return@capture
         }
         pendingCameraFile = file
         cameraLauncher.launch(uri)

@@ -38,6 +38,14 @@ The composer shows the device's current location on the preview map so users can
 
 The composer never tracks location to disk or in the background, so `NSLocationAlwaysAndWhenInUseUsageDescription` is not required. If the user declines or the key is absent, the composer still works — the puck is simply not shown.
 
+### Camera permission (optional)
+
+When a user taps **Add photos**, the composer offers "Choose from Library" by default. To additionally let them capture a new photo without leaving the app, add the following key to your app target's **Info.plist**:
+
+- `NSCameraUsageDescription` (Privacy — Camera Usage Description) — a short sentence shown in the permission prompt, e.g. *"Attach a photo of the road condition to your report."*
+
+With that key present, **Add photos** becomes a menu with both **Take Photo** and **Choose from Library**. If the key is absent (or the device has no camera), the button falls back to library-only — no code change needed in your integration.
+
 ### Install (Swift Package Manager)
 
 In Xcode: **File → Add Package Dependencies…** and paste:
@@ -272,6 +280,18 @@ The composer shows the device's current location on the preview map so users can
 ```
 
 Request the runtime permission before presenting the composer — e.g. with `rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission())`. The composer no-ops the puck silently when neither permission is granted, so it still works without location access; it just won't draw the dot.
+
+### Camera permission (optional)
+
+When a user taps **Add photos**, the composer offers "Choose from library" by default. To additionally let them capture a new photo without leaving the app, declare the camera permission in your app's **AndroidManifest.xml**:
+
+```xml
+<uses-permission android:name="android.permission.CAMERA" />
+```
+
+With that line present, **Add photos** opens a chooser with both **Take photo** and **Choose from library**. The composer handles the runtime permission prompt itself the first time the user taps **Take photo**. Captured JPEGs are written through a `FileProvider` the SDK ships internally (authority `${applicationId}.backroadstatus.fileprovider`) backed by the app's cache directory, so there's nothing else to wire up.
+
+If the permission isn't declared, the button falls back to library-only — no code change needed in your integration.
 
 ### Configure
 
