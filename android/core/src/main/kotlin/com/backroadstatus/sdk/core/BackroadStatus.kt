@@ -24,6 +24,7 @@ class BackroadStatus private constructor() {
 
     internal val auth = Auth()
     internal val api = ApiClient()
+    internal val search = SearchClient(apiClient = api)
 
     val isAuthenticated: Boolean get() = auth.hasValidToken
 
@@ -142,6 +143,22 @@ class BackroadStatus private constructor() {
     ): DraftPhoto {
         val config = requireConfig()
         return api.uploadDraftPhoto(tokenProvider(context), config.issuer, data, fileName)
+    }
+
+    /**
+     * Suggestions from BackroadStatus's path index for [query]. Host apps
+     * that want to merge in third-party geocoder results should do so above
+     * this call.
+     */
+    suspend fun searchPathSuggestions(query: String, limit: Int = 5): List<PathSearchSuggestion> {
+        val config = requireConfig()
+        return search.suggestions(config.issuer, query, limit)
+    }
+
+    /** Resolves a [PathSearchSuggestion.id] into the full [RoadDetail]. */
+    suspend fun searchPath(id: String): RoadDetail {
+        val config = requireConfig()
+        return search.path(config.issuer, id)
     }
 
     internal fun requireConfig(): Config = config ?: throw BackroadStatusError.NotConfigured

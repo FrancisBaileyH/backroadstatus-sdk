@@ -1,2 +1,24 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" />
+<!--
+  CAMERA permission is *not* declared here on purpose. The composer only
+  offers the "Take Photo" option when the host app's own manifest declares
+  CAMERA, so library-only hosts don't accidentally advertise camera access
+  on the Play Store listing.
+
+  The FileProvider below is always merged in because it's needed for the
+  camera flow and is inert otherwise; its authority namespaces onto the
+  host app id so two apps shipping this SDK don't collide.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.backroadstatus.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/backroadstatus_camera_paths" />
+        </provider>
+    </application>
+</manifest>

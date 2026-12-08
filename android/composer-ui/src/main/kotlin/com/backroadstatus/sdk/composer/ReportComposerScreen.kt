@@ -1,6 +1,8 @@
 package com.backroadstatus.sdk.composer
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -25,6 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AddCircleOutline
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
@@ -74,6 +77,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import coil.compose.AsyncImage
 import com.backroadstatus.sdk.core.BackroadStatus
 import com.backroadstatus.sdk.core.BackroadStatusError
@@ -101,6 +106,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
@@ -401,23 +407,79 @@ fun BackroadStatusReportScreen(
                 val bytes = withContext(Dispatchers.IO) {
                     runCatching { context.contentResolver.openInputStream(uri)?.use { it.readBytes() } }.getOrNull()
                 } ?: continue
-                val photoId = UUID.randomUUID().toString()
-                withContext(Dispatchers.IO) { draftStore.writePhoto(photoId, bytes) }
-                val isUploading = isNetworkAvailable
-                photos.add(
-                    DraftPhotoState(
-                        id = photoId,
-                        data = bytes,
-                        caption = "",
-                        isUploading = isUploading,
-                    ),
-                )
-                if (isUploading) {
-                    scope.launch { uploadDraftPhoto(context, photoId, bytes, photos) }
-                }
+                addPhotoBytes(bytes, draftStore, photos, isNetworkAvailable, context, scope)
                 if (photos.size >= Composer.maxPhotos) break
             }
         }
+    }
+
+    // --- Camera capture plumbing (host-opt-in) ---
+    // Only enabled when the host app declared CAMERA in its manifest;
+    // otherwise `requestPermissions` would silently deny without ever
+    // showing a prompt, so the chooser hides the camera option entirely.
+    val cameraDeclaredByHost = remember(context) { hostDeclaresCamera(context) }
+
+    // Target file for the *in-flight* capture. Set right before launching
+    // and cleared in the result callback (whether the user captured or
+    // cancelled) so we don't leak JPEG files on retakes.
+    var pendingCameraFile by remember { mutableStateOf<File?>(null) }
+
+    val cameraLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture(),
+    ) { success ->
+        val file = pendingCameraFile
+        pendingCameraFile = null
+        if (file == null || draftStore == null) return@rememberLauncherForActivityResult
+        if (!success) {
+            file.delete()
+            return@rememberLauncherForActivityResult
+        }
+        scope.launch {
+            val bytes = withContext(Dispatchers.IO) {
+                val b = runCatching { file.readBytes() }.getOrNull()
+                file.delete()
+                b
+            } ?: return@launch
+            addPhotoBytes(bytes, draftStore, photos, isNetworkAvailable, context, scope)
+        }
+    }
+
+    val startCameraCapture: () -> Unit = launch@{
+        val dir = File(context.cacheDir, "CameraCaptures").apply { mkdirs() }
+        val file = File(dir, "capture-${UUID.randomUUID()}.jpg")
+        val uri = runCatching {
+            FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.backroadstatus.fileprovider",
+                file,
+            )
+        }.getOrElse { t ->
+            Log.w("Composer", "FileProvider lookup failed, is the manifest merge wired up? ${t.message}")
+            return@launch
+        }
+        pendingCameraFile = file
+        cameraLauncher.launch(uri)
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted -> if (granted) startCameraCapture() }
+
+    val requestCameraCapture: () -> Unit = {
+        val granted = ContextCompat.checkSelfPermission(
+            context, Manifest.permission.CAMERA,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) startCameraCapture()
+        else cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+    }
+
+    // Shown when the host supports camera; a plain tap on "Add photos"
+    // routes through this so the user picks a source.
+    var showPhotoSourceDialog by remember { mutableStateOf(false) }
+
+    val requestAddPhoto: () -> Unit = {
+        if (cameraDeclaredByHost) showPhotoSourceDialog = true
+        else photoLauncher.launch("image/*")
     }
 
     val requestDismiss: () -> Unit = {
@@ -659,7 +721,7 @@ fun BackroadStatusReportScreen(
 
                     PhotosSection(
                         photos = photos,
-                        onPickPhotos = { photoLauncher.launch("image/*") },
+                        onPickPhotos = requestAddPhoto,
                         onRemove = { photo ->
                             photos.removeAll { it.id == photo.id }
                             draftStore?.removePhoto(photo.id)
@@ -819,6 +881,34 @@ fun BackroadStatusReportScreen(
                         onDismiss()
                     }) { Text("Discard") }
                     TextButton(onClick = { showCancelDialog = false }) { Text("Keep editing") }
+                }
+            },
+        )
+    }
+
+    if (showPhotoSourceDialog) {
+        AlertDialog(
+            onDismissRequest = { showPhotoSourceDialog = false },
+            title = { Text("Add photo") },
+            text = { Text("Take a new photo or choose one from your library.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showPhotoSourceDialog = false
+                    requestCameraCapture()
+                }) {
+                    Icon(Icons.Filled.PhotoCamera, contentDescription = null)
+                    Spacer(Modifier.size(6.dp))
+                    Text("Take photo")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    showPhotoSourceDialog = false
+                    photoLauncher.launch("image/*")
+                }) {
+                    Icon(Icons.Filled.PhotoLibrary, contentDescription = null)
+                    Spacer(Modifier.size(6.dp))
+                    Text("Choose from library")
                 }
             },
         )
@@ -1683,6 +1773,55 @@ private fun friendlyRoadLoadError(t: Throwable): String {
     if (t is BackroadStatusError.NotAuthenticated) return "You're not signed in."
     if (t is BackroadStatusError.SimulatedOffline) return "You're offline."
     return "Couldn't reach the server to load this road. Download the area for offline use, or try again when you're online."
+}
+
+/**
+ * Shared ingest path for both the library picker and the camera capture.
+ * Writes bytes to the draft store, appends a row to [photos], and kicks
+ * off an eager upload if the network is up. Must run on the main thread
+ * because it mutates the Compose snapshot list [photos].
+ */
+private suspend fun addPhotoBytes(
+    bytes: ByteArray,
+    draftStore: DraftStore,
+    photos: MutableList<DraftPhotoState>,
+    isNetworkAvailable: Boolean,
+    context: Context,
+    scope: kotlinx.coroutines.CoroutineScope,
+) {
+    if (photos.size >= Composer.maxPhotos) return
+    val photoId = UUID.randomUUID().toString()
+    withContext(Dispatchers.IO) { draftStore.writePhoto(photoId, bytes) }
+    val isUploading = isNetworkAvailable
+    photos.add(
+        DraftPhotoState(
+            id = photoId,
+            data = bytes,
+            caption = "",
+            isUploading = isUploading,
+        ),
+    )
+    if (isUploading) {
+        scope.launch { uploadDraftPhoto(context, photoId, bytes, photos) }
+    }
+}
+
+/**
+ * True when the host app has declared `android.permission.CAMERA` in its
+ * own manifest. We need this because if the host hasn't declared the
+ * permission, `requestPermissions` returns immediately with DENIED and
+ * never shows a prompt — so we'd rather hide the "Take Photo" option
+ * than silently no-op after a tap.
+ */
+private fun hostDeclaresCamera(context: Context): Boolean = try {
+    val info = context.packageManager.getPackageInfo(
+        context.packageName,
+        PackageManager.GET_PERMISSIONS,
+    )
+    info.requestedPermissions?.any { it == Manifest.permission.CAMERA } == true
+} catch (t: Throwable) {
+    Log.i("Composer", "Could not read host permissions: ${t.message}")
+    false
 }
 
 private suspend fun uploadDraftPhoto(

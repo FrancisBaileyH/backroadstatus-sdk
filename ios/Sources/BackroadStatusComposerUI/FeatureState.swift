@@ -14,7 +14,8 @@ public enum FeatureIcon {
         "OPEN_GATE", "LOCKED_GATE", "POTENTIAL_GATE",
         "MANAGED_OPEN_GATE", "MANAGED_LOCKED_GATE",
         "BRIDGE_IN", "BRIDGE_OUT", "BRIDGE_UNKNOWN", "FOOT_BRIDGE",
-        "IMPASSE", "BYPASS", "HYDROPOWER_STATION"
+        "IMPASSE", "BYPASS", "HYDROPOWER_STATION",
+        "RECREATION_SITE", "4WDABC_RECREATION_SITE"
     ]
 
     /// SwiftUI image for a feature type. Returns the bundled SVG asset when

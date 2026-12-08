@@ -152,6 +152,20 @@ public final class BackroadStatus {
         return try await api.uploadDraftPhoto(tokenProvider: tokenProvider(config: config), issuer: config.issuer, data: data, fileName: fileName)
     }
 
+    /// Suggestions from BackroadStatus's path index for `query`. Host apps
+    /// that want to merge in third-party geocoder results should do so
+    /// above this call.
+    public func searchPathSuggestions(query: String, limit: Int = 5) async throws -> [PathSearchSuggestion] {
+        let config = try requireConfig()
+        return try await api.searchPathSuggestions(issuer: config.issuer, query: query, limit: limit)
+    }
+
+    /// Resolves a ``PathSearchSuggestion/id`` into the full ``RoadDetail``.
+    public func searchPath(id: String) async throws -> RoadDetail {
+        let config = try requireConfig()
+        return try await api.searchPath(issuer: config.issuer, id: id)
+    }
+
     func requireConfig() throws -> Config {
         guard let config else { throw BackroadStatusError.notConfigured }
         return config

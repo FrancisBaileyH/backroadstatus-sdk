@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Shared with the host app's FileProvider via the authority
+  "${applicationId}.backroadstatus.fileprovider" declared in this module's
+  AndroidManifest.xml. Points at the subdirectory `CameraCaptures/` under
+  the app's internal cache so captured JPEGs don't leak into user-visible
+  storage and get swept by the OS when disk is tight.
+-->
+<paths>
+    <cache-path name="backroadstatus-camera" path="CameraCaptures/" />
+</paths>
