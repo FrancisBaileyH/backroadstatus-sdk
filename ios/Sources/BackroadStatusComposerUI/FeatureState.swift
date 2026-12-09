@@ -27,6 +27,14 @@ public enum FeatureIcon {
         }
         return Image(systemName: "mappin.and.ellipse")
     }
+
+    /// True for PathFeatureType values owned by scheduled server jobs
+    /// (currently the MANAGED_*_GATE variants). These appear in the
+    /// composer's discovered-features list for context but the user can't
+    /// verify / update them — the server owns their state.
+    public static func isManaged(_ typeName: String) -> Bool {
+        typeName.hasPrefix("MANAGED_")
+    }
 }
 
 /// User-facing state for a discovered road feature in the composer's

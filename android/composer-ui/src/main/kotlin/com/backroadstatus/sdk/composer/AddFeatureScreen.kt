@@ -216,8 +216,8 @@ private fun TypePickerRow(
         modifier = Modifier
             .fillMaxWidth()
             .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 12.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+            .padding(horizontal = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         for (type in CreatableFeatureType.entries) {
             val isSelected = selected == type
@@ -227,7 +227,7 @@ private fun TypePickerRow(
             val fg = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
             Column(
                 modifier = Modifier
-                    .width(90.dp)
+                    .width(76.dp)
                     .background(bg, RoundedCornerShape(10.dp))
                     .border(
                         width = 1.5.dp,
@@ -235,9 +235,9 @@ private fun TypePickerRow(
                         shape = RoundedCornerShape(10.dp),
                     )
                     .clickable { onSelect(type) }
-                    .padding(vertical = 8.dp, horizontal = 6.dp),
+                    .padding(vertical = 4.dp, horizontal = 4.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 FeatureSvgImage(typeName = type.wire, modifier = Modifier.size(28.dp))
                 Text(

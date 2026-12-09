@@ -762,6 +762,7 @@ struct ReportComposerView<Map: View>: View {
     private func discoveredFeatureRow(feature: RoadFeatureDetail) -> some View {
         let status = featureStatuses[feature.id] ?? .unverified
         let options = FeatureTransition.options(for: feature.type)
+        let isManaged = FeatureIcon.isManaged(feature.type)
         // In .changed state the icon tracks the user's current type pick so
         // the row reflects the transition immediately (e.g. open-gate ↔
         // locked-gate glyph swap on toggle). Falls back to the original
@@ -793,6 +794,7 @@ struct ReportComposerView<Map: View>: View {
                 .pickerStyle(.menu)
                 .labelsHidden()
                 .fixedSize()
+                .disabled(isManaged)
             }
 
             // Description sits on its own line, flush-left with the icon.
@@ -1898,6 +1900,9 @@ struct ReportComposerView<Map: View>: View {
     /// entries as "no comment."
     private func buildFeatureUpdates() -> [FeatureUpdateInput] {
         var updates: [FeatureUpdateInput] = discoveredFeatures.compactMap { feature in
+            // Managed features are owned by the server — never emit updates
+            // for them, even if a stale draft carried a non-unverified status.
+            if FeatureIcon.isManaged(feature.type) { return nil }
             let status = featureStatuses[feature.id] ?? .unverified
             switch status {
             case .unverified:

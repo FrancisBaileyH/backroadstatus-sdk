@@ -49,17 +49,41 @@ enum MarkerRasterizer {
 
     // MARK: - Feature icon
 
+    /// Intrinsic point size of each bundled feature-type SVG — mirrors the
+    /// `width`/`height` attributes on the shipped SVG assets. Rasterizing
+    /// at these dimensions keeps the composer's map pins visually
+    /// consistent with the host map's symbol-layer rendering, which draws
+    /// the same SVGs at the same intrinsic size.
+    private static let featureIntrinsicSize: [String: CGSize] = [
+        "OPEN_GATE":            CGSize(width: 30, height: 15),
+        "LOCKED_GATE":          CGSize(width: 30, height: 15),
+        "POTENTIAL_GATE":       CGSize(width: 30, height: 15),
+        "MANAGED_OPEN_GATE":    CGSize(width: 30, height: 18),
+        "MANAGED_LOCKED_GATE":  CGSize(width: 30, height: 18),
+        "WARNING":              CGSize(width: 26, height: 22),
+        "IMPASSE":              CGSize(width: 20, height: 20),
+        "BRIDGE_IN":            CGSize(width: 24, height: 24),
+        "BRIDGE_OUT":           CGSize(width: 24, height: 24),
+        "BRIDGE_UNKNOWN":       CGSize(width: 24, height: 24),
+        "FOOT_BRIDGE":          CGSize(width: 24, height: 24),
+        "BYPASS":               CGSize(width: 24, height: 24),
+        "HYDROPOWER_STATION":   CGSize(width: 24, height: 24),
+    ]
+
     /// Pre-renders the bundled feature-type SVG into a `UIImage` at the
-    /// composer's standard marker size.
+    /// SVG's native dimensions, so composer markers match the host map's
+    /// symbol-layer icons pixel-for-pixel. Falls back to a 20pt square for
+    /// unknown types (SF Symbol pin).
     @MainActor
-    static func featureIcon(typeName: String, size: CGFloat = 32) -> UIImage {
-        let key = "feature-\(typeName)-\(Int(size))"
+    static func featureIcon(typeName: String) -> UIImage {
+        let size = featureIntrinsicSize[typeName] ?? CGSize(width: 20, height: 20)
+        let key = "feature-\(typeName)-\(Int(size.width))x\(Int(size.height))"
         if let cached = cache[key] { return cached }
         let renderer = ImageRenderer(
             content: FeatureIcon.image(for: typeName)
                 .resizable()
                 .scaledToFit()
-                .frame(width: size, height: size)
+                .frame(width: size.width, height: size.height)
         )
         renderer.scale = UIScreen.main.scale
         let image = renderer.uiImage ?? UIImage()

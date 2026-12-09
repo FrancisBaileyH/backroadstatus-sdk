@@ -1314,6 +1314,7 @@ private fun DiscoveredFeatureRow(
 ) {
     val status = featureStatuses[feature.id] ?: FeatureStatus.unverified
     val options = FeatureTransition.options(feature.type)
+    val isManaged = FeatureIcon.isManaged(feature.type)
     val effectiveType = if (status == FeatureStatus.changed)
         featureChangeTypes[feature.id] ?: feature.type else feature.type
 
@@ -1343,7 +1344,7 @@ private fun DiscoveredFeatureRow(
             }
             // Status picker.
             var expanded by remember { mutableStateOf(false) }
-            TextButton(onClick = { expanded = true }) { Text(status.displayName) }
+            TextButton(enabled = !isManaged, onClick = { expanded = true }) { Text(status.displayName) }
             DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
                 for (s in FeatureStatus.entries) {
                     DropdownMenuItem(text = { Text(s.displayName) }, onClick = { expanded = false; featureStatuses[feature.id] = s })
@@ -2021,6 +2022,9 @@ private fun buildFeatureUpdates(
 ): List<FeatureUpdateInput> {
     val out = ArrayList<FeatureUpdateInput>()
     for (feature in discoveredFeatures) {
+        // Managed features are owned by the server — never emit updates for
+        // them, even if a stale draft carried a non-unverified status.
+        if (FeatureIcon.isManaged(feature.type)) continue
         val status = featureStatuses[feature.id] ?: FeatureStatus.unverified
         when (status) {
             FeatureStatus.unverified -> {}

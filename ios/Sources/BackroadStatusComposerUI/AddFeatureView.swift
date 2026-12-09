@@ -208,7 +208,7 @@ struct AddFeatureView<Map: View>: View {
                         selectedType = type
                         errorMessage = nil
                     } label: {
-                        VStack(spacing: 4) {
+                        VStack(spacing: 2) {
                             type.icon
                                 .resizable()
                                 .scaledToFit()
@@ -217,9 +217,9 @@ struct AddFeatureView<Map: View>: View {
                                 .font(.caption2)
                                 .lineLimit(1)
                         }
-                        .frame(minWidth: 78, minHeight: 60)
-                        .padding(.vertical, 6)
-                        .padding(.horizontal, 8)
+                        .frame(minWidth: 72, minHeight: 48)
+                        .padding(.vertical, 2)
+                        .padding(.horizontal, 6)
                         .background(isSelected ? Color.accentColor.opacity(0.18) : Color(uiColor: .secondarySystemBackground))
                         .foregroundStyle(isSelected ? Color.accentColor : .primary)
                         .overlay(
@@ -231,9 +231,8 @@ struct AddFeatureView<Map: View>: View {
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.vertical, 2)
         }
-        .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+        .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
     }
 
     private func save() {

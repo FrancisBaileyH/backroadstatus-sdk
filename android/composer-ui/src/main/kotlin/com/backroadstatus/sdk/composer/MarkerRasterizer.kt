@@ -23,6 +23,14 @@ object MarkerRasterizer {
 
     private val bitmapCache: MutableMap<String, Bitmap> = HashMap()
     private val svgCache: MutableMap<String, SVG> = HashMap()
+    /**
+     * Native documentWidth/Height of each parsed SVG, captured on first
+     * parse. Separate from the shared [SVG] object because
+     * [FeatureSvgImage] and [featureIcon] both mutate `documentWidth` /
+     * `documentHeight` on the cached instance before rendering, so the
+     * SVG's live values can't be trusted to reflect the original.
+     */
+    private val intrinsicSizeCache: MutableMap<String, Pair<Float, Float>> = HashMap()
 
     /**
      * Small colored dot with white border + soft drop shadow — mirrors the
@@ -67,26 +75,31 @@ object MarkerRasterizer {
     }
 
     /**
-     * Pre-renders the bundled feature-type SVG into a bitmap at the
-     * composer's standard marker size.
+     * Pre-renders the bundled feature-type SVG into a bitmap at the SVG's
+     * own intrinsic dimensions (interpreted as dp). Matches the pixel size
+     * the host map's symbol-layer draws the same SVGs at, so composer pins
+     * stay consistent with the surrounding map's icons. A square [sizeDp]
+     * fallback kicks in only for SVGs that ship without width/height
+     * attributes.
      */
     fun featureIcon(
         context: Context,
         typeName: String,
-        sizeDp: Float = 32f,
+        sizeDp: Float = 24f,
     ): Bitmap? {
         val density = context.resources.displayMetrics.density
-        val sizePx = (sizeDp * density).roundToInt()
-        val key = "feature-$typeName-$sizePx"
+        val svg = loadSvg(context, typeName) ?: return null
+        val (intrinsicW, intrinsicH) = intrinsicSizeCache[typeName] ?: (sizeDp to sizeDp)
+        val widthPx = (intrinsicW * density).roundToInt().coerceAtLeast(1)
+        val heightPx = (intrinsicH * density).roundToInt().coerceAtLeast(1)
+
+        val key = "feature-$typeName-${widthPx}x$heightPx"
         bitmapCache[key]?.let { return it }
 
-        val svg = loadSvg(context, typeName) ?: return null
-
-        val bitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+        val bitmap = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
-        // Preserve the SVG's native aspect ratio; AndroidSVG scales to fit.
-        svg.documentWidth = sizePx.toFloat()
-        svg.documentHeight = sizePx.toFloat()
+        svg.documentWidth = widthPx.toFloat()
+        svg.documentHeight = heightPx.toFloat()
         svg.renderToCanvas(canvas)
 
         bitmapCache[key] = bitmap
@@ -106,6 +119,10 @@ object MarkerRasterizer {
         return try {
             context.applicationContext.assets.open(path).use { stream ->
                 val parsed = SVG.getFromInputStream(stream)
+                // Capture native dimensions before anyone mutates them.
+                val w = parsed.documentWidth
+                val h = parsed.documentHeight
+                if (w > 0f && h > 0f) intrinsicSizeCache[typeName] = w to h
                 svgCache[typeName] = parsed
                 parsed
             }
@@ -118,5 +135,6 @@ object MarkerRasterizer {
     fun clearCache() {
         bitmapCache.clear()
         svgCache.clear()
+        intrinsicSizeCache.clear()
     }
 }

@@ -25,6 +25,14 @@ object FeatureIcon {
     /** Neutral fallback for unknown / future feature types. */
     val fallbackVector: ImageVector get() = Icons.Filled.Place
 
+    /**
+     * True for PathFeatureType values owned by scheduled server jobs
+     * (currently the MANAGED_*_GATE variants). These appear in the
+     * composer's discovered-features list for context but the user can't
+     * verify / update them — the server owns their state.
+     */
+    fun isManaged(typeName: String): Boolean = typeName.startsWith("MANAGED_")
+
     internal val bundled: Set<String> = setOf(
         "WARNING",
         "OPEN_GATE", "LOCKED_GATE", "POTENTIAL_GATE",
