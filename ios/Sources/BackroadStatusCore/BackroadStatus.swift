@@ -95,6 +95,14 @@ public final class BackroadStatus {
         return try await api.me(tokenProvider: tokenProvider(config: config), issuer: config.issuer)
     }
 
+    /// Public profile for the user with the given id: display name, location,
+    /// join date, vehicles, contribution totals, achievements, and badges.
+    /// Email is not included — use ``me()`` for the caller's email.
+    public func profile(id: String) async throws -> Profile {
+        let config = try requireConfig()
+        return try await api.profile(tokenProvider: tokenProvider(config: config), issuer: config.issuer, id: id)
+    }
+
     public func createBulletin(_ input: CreateBulletinInput) async throws -> Bulletin {
         let config = try requireConfig()
         return try await api.createBulletin(tokenProvider: tokenProvider(config: config), issuer: config.issuer, input: input)
@@ -368,6 +376,40 @@ public struct MeResponse: Decodable {
     public let id: String
     public let email: String
     public let name: String
+}
+
+public struct Profile: Decodable, Sendable {
+    public let id: String
+    public let name: String
+    public let location: String?
+    /// Join date as a Unix epoch in milliseconds.
+    public let memberSince: Int64
+    public let verified: Bool
+    /// Account-level badges, e.g. `SITE_ADMIN`, `SITE_MAINTAINER`. Empty for
+    /// users with no elevated role. Kept as plain strings so new server-side
+    /// values don't break decoding.
+    public let badges: [String]
+    /// Earned achievements, e.g. `TOP_CONTRIBUTOR`. Empty for users with none.
+    public let achievements: [String]
+    public let contributions: ProfileContributions
+    public let vehicles: [ProfileVehicle]
+}
+
+public struct ProfileContributions: Decodable, Sendable {
+    public let bulletinCount: Int
+    public let photoCount: Int
+    /// Contribution score: `6 × bulletinCount + 2 × photoCount`.
+    public let totalPoints: Int
+}
+
+public struct ProfileVehicle: Decodable, Sendable {
+    public let name: String
+    /// `VehicleCategory` wire name ("SUV", "TRUCK", …). Kept as plain
+    /// `String` for forward-compat with new server-side categories; map via
+    /// `VehicleCategory(rawValue:)` when you need the typed form.
+    public let category: String
+    public let description: String?
+    public let photoUrl: URL?
 }
 
 public enum BackroadStatusError: Error, LocalizedError {

@@ -183,3 +183,46 @@ data class MeResponse(
     val email: String,
     val name: String,
 )
+
+/**
+ * Public profile for a BackroadStatus user. Mirrors `GET /profile/{id}` and
+ * carries no email — use [MeResponse] via `me()` if you need the caller's
+ * email. Badges and achievements stay as plain strings so new server-side
+ * values don't break decoding.
+ */
+@Serializable
+data class Profile(
+    val id: String,
+    val name: String,
+    val location: String? = null,
+    /** Join date as a Unix epoch in milliseconds. */
+    val memberSince: Long,
+    val verified: Boolean,
+    /** e.g. `SITE_ADMIN`, `SITE_MAINTAINER`. Empty for users with no elevated role. */
+    val badges: List<String> = emptyList(),
+    /** e.g. `TOP_CONTRIBUTOR`. Empty for users with none earned. */
+    val achievements: List<String> = emptyList(),
+    val contributions: ProfileContributions,
+    val vehicles: List<ProfileVehicle> = emptyList(),
+)
+
+@Serializable
+data class ProfileContributions(
+    val bulletinCount: Long,
+    val photoCount: Long,
+    /** Contribution score: `6 × bulletinCount + 2 × photoCount`. */
+    val totalPoints: Long,
+)
+
+@Serializable
+data class ProfileVehicle(
+    val id: String,
+    val name: String,
+    /**
+     * [VehicleCategory] wire name ("SUV", "TRUCK", …). Kept as plain
+     * `String` for forward-compat with new server-side categories; map via
+     * `VehicleCategory.valueOf(...)` when you need the typed form.
+     */
+    val category: String,
+    val description: String? = null,
+)

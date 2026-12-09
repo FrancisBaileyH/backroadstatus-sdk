@@ -95,6 +95,11 @@ internal class ApiClient(
         return getDecoded(url, tokenProvider)
     }
 
+    suspend fun profile(tokenProvider: TokenProvider, issuer: String, id: String): Profile {
+        val url = "${integrationsV1(issuer)}/profile/$id"
+        return getDecoded(url, tokenProvider)
+    }
+
     suspend fun createBulletin(
         tokenProvider: TokenProvider,
         issuer: String,

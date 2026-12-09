@@ -167,7 +167,6 @@ public struct BackroadStatusPendingBulletinsView<Map: View>: View {
                 .padding(.horizontal, 32)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(uiColor: .systemGroupedBackground))
     }
 
     @ViewBuilder

@@ -77,6 +77,16 @@ class BackroadStatus private constructor() {
         return api.me(tokenProvider(context), config.issuer)
     }
 
+    /**
+     * Public profile for the user with the given [id]: display name, location,
+     * join date, vehicles, contribution totals, achievements, and badges.
+     * Email is not included — use [me] for the caller's email.
+     */
+    suspend fun profile(context: Context, id: String): Profile {
+        val config = requireConfig()
+        return api.profile(tokenProvider(context), config.issuer, id)
+    }
+
     suspend fun createBulletin(context: Context, input: CreateBulletinInput): Bulletin {
         val config = requireConfig()
         return api.createBulletin(tokenProvider(context), config.issuer, input)

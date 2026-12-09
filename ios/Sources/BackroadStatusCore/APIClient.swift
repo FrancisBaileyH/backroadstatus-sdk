@@ -70,6 +70,11 @@ final class APIClient {
         return try await get(url: url, tokenProvider: tokenProvider)
     }
 
+    func profile(tokenProvider: TokenProvider, issuer: URL, id: String) async throws -> Profile {
+        let url = integrationsV1(issuer: issuer).appendingPathComponent("profile").appendingPathComponent(id)
+        return try await get(url: url, tokenProvider: tokenProvider)
+    }
+
     func createBulletin(tokenProvider: TokenProvider, issuer: URL, input: CreateBulletinInput) async throws -> Bulletin {
         let url = integrationsV1(issuer: issuer).appendingPathComponent("bulletins")
         return try await post(url: url, tokenProvider: tokenProvider, body: input)
