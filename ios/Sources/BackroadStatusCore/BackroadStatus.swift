@@ -160,18 +160,21 @@ public final class BackroadStatus {
         return try await api.uploadDraftPhoto(tokenProvider: tokenProvider(config: config), issuer: config.issuer, data: data, fileName: fileName)
     }
 
-    /// Suggestions from BackroadStatus's path index for `query`. Host apps
-    /// that want to merge in third-party geocoder results should do so
-    /// above this call.
-    public func searchPathSuggestions(query: String, limit: Int = 5) async throws -> [PathSearchSuggestion] {
+    /// Search suggestions for `query`. Results may be places (addresses,
+    /// POIs) or roads; use ``geocodePlace(id:)`` to resolve the chosen
+    /// suggestion's coordinates. Host apps that want to merge in third-party
+    /// geocoder results should do so above this call.
+    public func searchPlaces(query: String, limit: Int = 5) async throws -> [SearchSuggestion] {
         let config = try requireConfig()
-        return try await api.searchPathSuggestions(issuer: config.issuer, query: query, limit: limit)
+        return try await api.searchPlaces(issuer: config.issuer, query: query, limit: limit)
     }
 
-    /// Resolves a ``PathSearchSuggestion/id`` into the full ``RoadDetail``.
-    public func searchPath(id: String) async throws -> RoadDetail {
+    /// Resolves a ``SearchSuggestion/id`` into coordinates plus the raw
+    /// `place_type` metadata. For roads, call ``road(id:)`` with the same
+    /// id to pull full geometry.
+    public func geocodePlace(id: String) async throws -> GeocodeResult {
         let config = try requireConfig()
-        return try await api.searchPath(issuer: config.issuer, id: id)
+        return try await api.geocodePlace(issuer: config.issuer, id: id)
     }
 
     func requireConfig() throws -> Config {
