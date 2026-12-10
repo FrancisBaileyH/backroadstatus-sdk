@@ -165,6 +165,19 @@ class SubmissionQueue internal constructor(
         roadName: String? = null,
         draftSnapshot: ByteArray? = null,
     ): SubmissionOutcome {
+        // Collapse any prior attempts for this same bulletin. The composer
+        // keeps `clientSubmissionId` stable across submit taps, so a user
+        // tapping Submit after a parked `.failed` entry (e.g. offline token
+        // refresh) would otherwise stack a fresh row in the tray on every
+        // tap. The server already dedupes on `clientSubmissionId`; mirror
+        // that on-device so the tray carries at most one row per bulletin.
+        for (item in _pending.value) {
+            if (item.clientSubmissionId == input.clientSubmissionId) {
+                removeFromDisk(item.id)
+            }
+        }
+        reloadPending()
+
         val entry = StoredSubmission(
             id = UUID.randomUUID().toString(),
             input = input,
@@ -365,12 +378,35 @@ class SubmissionQueue internal constructor(
 
     /** Network-ish errors get retried; everything else bubbles up. */
     private fun isRetryable(t: Throwable): Boolean {
-        if (t is IOException) return true
+        if (isNetworkError(t)) return true
         if (t is BackroadStatusError.SimulatedOffline) return true
         if (t is BackroadStatusError.ApiError) {
             // >= 500: server hiccup. 429: rate-limited. < 0: our own
             // "couldn't even read a response" sentinel. All worth retrying.
             return t.status >= 500 || t.status == 429 || t.status < 0
+        }
+        if (t is BackroadStatusError.OAuthFailed) {
+            // A token refresh that failed because the device is offline
+            // isn't an "auth is broken" state — it's the same transient
+            // network condition that makes a bulletin submit retryable.
+            // Re-park as queued so the connectivity monitor sweeps it
+            // once the device is back online.
+            return t.cause?.let(::isNetworkError) == true
+        }
+        return false
+    }
+
+    /**
+     * True if [t] — or anything it wraps — is a transient network failure.
+     * AppAuth wraps the underlying [IOException] inside its own exception,
+     * so we have to look past the outermost layer when deciding retryability.
+     */
+    private fun isNetworkError(t: Throwable): Boolean {
+        var current: Throwable? = t
+        while (current != null) {
+            if (current is IOException) return true
+            if (current.cause === current) return false
+            current = current.cause
         }
         return false
     }

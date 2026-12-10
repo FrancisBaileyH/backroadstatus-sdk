@@ -124,6 +124,17 @@ public final class SubmissionQueue: ObservableObject {
         roadName: String? = nil,
         draftSnapshot: Data? = nil
     ) async throws -> SubmissionOutcome {
+        // Collapse any prior attempts for this same bulletin. The composer
+        // keeps `clientSubmissionId` stable across submit taps, so a user
+        // tapping Submit after a parked `.failed` entry (e.g. offline token
+        // refresh) would otherwise stack a fresh row in the tray on every
+        // tap. The server already dedupes on `clientSubmissionId`; mirror
+        // that on-device so the tray carries at most one row per bulletin.
+        for item in pending where item.clientSubmissionId == input.clientSubmissionId {
+            removeFromDisk(id: item.id)
+        }
+        reloadPending()
+
         let entry = StoredSubmission(
             id: UUID(),
             input: input,
@@ -324,7 +335,7 @@ public final class SubmissionQueue: ObservableObject {
     /// Network-ish errors get retried; everything else bubbles up so the
     /// caller can show the user a real failure.
     private static func isRetryable(_ error: Error) -> Bool {
-        if error is URLError { return true }
+        if isNetworkError(error) { return true }
         if let api = error as? BackroadStatusError {
             switch api {
             case .simulatedOffline:
@@ -333,9 +344,30 @@ public final class SubmissionQueue: ObservableObject {
                 // >= 500: server hiccup. 429: rate-limited. < 0: our own
                 // "couldn't even read a response" sentinel. All worth retrying.
                 return status >= 500 || status == 429 || status < 0
-            case .notConfigured, .notAuthenticated, .oauthFailed:
+            case .oauthFailed(let underlying):
+                // A token refresh that failed because the device is offline
+                // isn't an "auth is broken" state — it's the same transient
+                // network condition that makes a bulletin submit retryable.
+                // Re-park as `.queued` so the connectivity monitor sweeps it
+                // once the device is back online.
+                return underlying.map(isNetworkError) ?? false
+            case .notConfigured, .notAuthenticated:
                 return false
             }
+        }
+        return false
+    }
+
+    /// True if the error — or anything it wraps — is a transient network
+    /// failure (`URLError`, or an `NSError` in `NSURLErrorDomain`). AppAuth
+    /// wraps the underlying `URLError` inside an `NSError`, so we have to
+    /// look past the outermost layer when deciding retryability.
+    private static func isNetworkError(_ error: Error) -> Bool {
+        if error is URLError { return true }
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain { return true }
+        if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isNetworkError(underlying)
         }
         return false
     }

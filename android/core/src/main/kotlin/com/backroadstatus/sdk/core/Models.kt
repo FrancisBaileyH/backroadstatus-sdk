@@ -71,12 +71,18 @@ data class Bulletin(
     val createdDate: Long,
     val ownerId: String,
     val ownerName: String,
-    val type: String,
+    val ownerVerified: Boolean = false,
     val replyCount: Long,
     val distanceMeters: Double? = null,
-    val conditionRating: String? = null,
+    val conditionRatings: List<BulletinConditionRating> = emptyList(),
     val photos: List<BulletinPhoto> = emptyList(),
     val vehicles: List<BulletinVehicle> = emptyList(),
+)
+
+@Serializable
+data class BulletinConditionRating(
+    val point: List<Double>,
+    val condition: String,
 )
 
 @Serializable

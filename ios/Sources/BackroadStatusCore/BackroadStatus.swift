@@ -256,12 +256,19 @@ public struct Bulletin: Decodable, Identifiable, Sendable {
     public let createdDate: Int64
     public let ownerId: String
     public let ownerName: String
-    public let type: String
+    public let ownerVerified: Bool
     public let replyCount: Int64
     public let distanceMeters: Double?
-    public let conditionRating: String?
+    public let conditionRatings: [BulletinConditionRating]
     public let photos: [BulletinPhoto]
     public let vehicles: [BulletinVehicle]
+}
+
+public struct BulletinConditionRating: Decodable, Sendable {
+    /// `[lon, lat]`.
+    public let point: [Double]
+    /// Enum name of the server's `PathCondition` ("NOMINAL", "DEGRADED", …).
+    public let condition: String
 }
 
 public struct BulletinPhoto: Decodable, Sendable {
