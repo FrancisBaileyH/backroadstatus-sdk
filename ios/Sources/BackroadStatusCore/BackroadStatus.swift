@@ -115,6 +115,34 @@ public final class BackroadStatus {
         return try await api.road(tokenProvider: tokenProvider(config: config), issuer: config.issuer, id: id)
     }
 
+    /// One page of bulletins for the given road, newest first. Server clamps
+    /// `pageSize` to [1, 100] and `page` to >= 0; defaults mirror the server
+    /// (`pageSize: 20`). Not cached offline — call sites should surface the
+    /// resulting error when the network is unreachable.
+    public func bulletinsForPath(id: String, page: Int = 0, pageSize: Int = 20) async throws -> BulletinPage {
+        let config = try requireConfig()
+        return try await api.bulletinsForPath(
+            tokenProvider: tokenProvider(config: config),
+            issuer: config.issuer,
+            pathId: id,
+            page: page,
+            pageSize: pageSize
+        )
+    }
+
+    /// Global recent-bulletins feed across all roads, newest first. Mirrors
+    /// the server's `/bulletins/feed` endpoint used by the web home page.
+    /// Not cached offline — the recent view is intended for live use.
+    public func bulletinsFeed(page: Int = 0, pageSize: Int = 20) async throws -> BulletinPage {
+        let config = try requireConfig()
+        return try await api.bulletinsFeed(
+            tokenProvider: tokenProvider(config: config),
+            issuer: config.issuer,
+            page: page,
+            pageSize: pageSize
+        )
+    }
+
     /// Captures `auth` and `config` in a closure the API layer invokes to
     /// fetch a bearer token — once at the start of each request, and again
     /// (with `forceRefresh: true`) only when the first attempt comes back
@@ -186,9 +214,9 @@ public final class BackroadStatus {
 public struct RoadDetail: Sendable, Codable {
     public let id: String
     public let name: String
-    /// `[lon, lat]` pairs along the road from start to end. For
-    /// MultiLineString responses, condition segments are concatenated with
-    /// seam-dedupe so this stays a single ordered path.
+    /// `[lon, lat]` pairs along the road from start to end. Condition
+    /// segments are concatenated with seam-dedupe so this stays a single
+    /// ordered path.
     public let coordinates: [[Double]]
     /// Road features (gates, bridges, washouts, etc.) attached to this road.
     public let features: [RoadFeatureDetail]
@@ -198,12 +226,111 @@ public struct RoadDetail: Sendable, Codable {
     /// condition metadata.
     public let conditions: [RoadConditionPoint]
 
-    public init(id: String, name: String, coordinates: [[Double]], features: [RoadFeatureDetail] = [], conditions: [RoadConditionPoint] = []) {
+    // Optional on decode so cached entries written by an older SDK still
+    // deserialize without migration.
+    public let aliases: [String]
+    public let location: String?
+    public let region: String?
+    /// Permit holder / operator of record, when published by the server.
+    public let owner: String?
+    public let roadDescription: String?
+    public let lengthMeters: Double
+    /// Epoch ms. `0` means no condition reports have been filed.
+    public let lastConditionUpdateMillis: Int64
+    public let notices: [RoadNotice]
+    /// Condition segments in road order. Server-authoritative shape — the
+    /// per-coord `conditions` above are derived from the MultiLineString
+    /// sub-lines and preserved for composer compatibility.
+    public let conditionSegments: [RoadConditionSegment]
+
+    public init(
+        id: String,
+        name: String,
+        coordinates: [[Double]],
+        features: [RoadFeatureDetail] = [],
+        conditions: [RoadConditionPoint] = [],
+        aliases: [String] = [],
+        location: String? = nil,
+        region: String? = nil,
+        owner: String? = nil,
+        roadDescription: String? = nil,
+        lengthMeters: Double = 0,
+        lastConditionUpdateMillis: Int64 = 0,
+        notices: [RoadNotice] = [],
+        conditionSegments: [RoadConditionSegment] = []
+    ) {
         self.id = id
         self.name = name
         self.coordinates = coordinates
         self.features = features
         self.conditions = conditions
+        self.aliases = aliases
+        self.location = location
+        self.region = region
+        self.owner = owner
+        self.roadDescription = roadDescription
+        self.lengthMeters = lengthMeters
+        self.lastConditionUpdateMillis = lastConditionUpdateMillis
+        self.notices = notices
+        self.conditionSegments = conditionSegments
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, coordinates, features, conditions
+        case aliases, location, region, owner, roadDescription, lengthMeters
+        case lastConditionUpdateMillis, notices, conditionSegments
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        coordinates = try c.decodeIfPresent([[Double]].self, forKey: .coordinates) ?? []
+        features = try c.decodeIfPresent([RoadFeatureDetail].self, forKey: .features) ?? []
+        conditions = try c.decodeIfPresent([RoadConditionPoint].self, forKey: .conditions) ?? []
+        aliases = try c.decodeIfPresent([String].self, forKey: .aliases) ?? []
+        location = try c.decodeIfPresent(String.self, forKey: .location)
+        region = try c.decodeIfPresent(String.self, forKey: .region)
+        owner = try c.decodeIfPresent(String.self, forKey: .owner)
+        roadDescription = try c.decodeIfPresent(String.self, forKey: .roadDescription)
+        lengthMeters = try c.decodeIfPresent(Double.self, forKey: .lengthMeters) ?? 0
+        lastConditionUpdateMillis = try c.decodeIfPresent(Int64.self, forKey: .lastConditionUpdateMillis) ?? 0
+        notices = try c.decodeIfPresent([RoadNotice].self, forKey: .notices) ?? []
+        conditionSegments = try c.decodeIfPresent([RoadConditionSegment].self, forKey: .conditionSegments) ?? []
+    }
+}
+
+public struct RoadNotice: Sendable, Equatable, Codable {
+    public let title: String
+    public let message: String
+    /// Wire enum: `WARNING`, `INFO`. Kept as a plain string so new values
+    /// don't break decoding — mirror of how `Bulletin.conditionRatings[].condition`
+    /// is modeled.
+    public let type: String
+    /// Wire enum: `GENERAL`, `DEACTIVATION`, `CLOSURE`, `ACCESS_CHANGE`.
+    public let category: String
+
+    public init(title: String, message: String, type: String, category: String) {
+        self.title = title
+        self.message = message
+        self.type = type
+        self.category = category
+    }
+}
+
+public struct RoadConditionSegment: Sendable, Equatable, Codable {
+    /// Wire enum name (see ``Condition``).
+    public let condition: String
+    public let startMeters: Double
+    public let endMeters: Double
+    /// Epoch ms of the most recent report that produced this segment.
+    public let lastUpdatedAtMillis: Int64
+
+    public init(condition: String, startMeters: Double, endMeters: Double, lastUpdatedAtMillis: Int64) {
+        self.condition = condition
+        self.startMeters = startMeters
+        self.endMeters = endMeters
+        self.lastUpdatedAtMillis = lastUpdatedAtMillis
     }
 }
 
@@ -262,6 +389,16 @@ public struct Bulletin: Decodable, Identifiable, Sendable {
     public let conditionRatings: [BulletinConditionRating]
     public let photos: [BulletinPhoto]
     public let vehicles: [BulletinVehicle]
+}
+
+public struct BulletinPage: Decodable, Sendable {
+    public let items: [Bulletin]
+    public let page: Int
+    public let pageSize: Int
+    public let totalItems: Int64
+    public let totalPages: Int
+
+    public var hasMore: Bool { page + 1 < totalPages }
 }
 
 public struct BulletinConditionRating: Decodable, Sendable {

@@ -130,30 +130,40 @@ struct Draft: Codable {
     }
 }
 
-/// Single-draft store backed by a single JSON file in Application Support.
+/// Multi-draft store backed by one JSON file per draft under
+/// `BackroadStatus/Drafts/<draftId>.json` in Application Support.
 ///
-/// The SDK enforces "one draft at a time" so the composer doesn't have to
-/// juggle a list — a draft either exists or it doesn't. If the user tries
-/// to start a report on a road that doesn't match the existing draft, the
-/// composer prompts them (handled in ReportComposerView, not here).
+/// One draft per road is the rule: the composer looks up by `roadId` when
+/// opening, so two reports for the same road share a single draft slot and
+/// auto-resume. Different roads can each have their own in-flight draft,
+/// which is what lets the Pending Bulletins view list them.
 ///
-/// `@Published currentDraft` lets SwiftUI views observe whether a draft
-/// exists without reaching into the file system.
+/// `@Published drafts` exposes the full list for SwiftUI observers; look
+/// up a specific one with `draft(forRoadId:)`.
 @MainActor
 final class DraftStore: ObservableObject {
     static let shared = DraftStore()
 
-    @Published private(set) var currentDraft: Draft?
+    @Published private(set) var drafts: [Draft] = []
 
-    private let storageURL: URL
+    private let draftsDirectory: URL
 
-    init(storageURL: URL = DraftStore.defaultStorageURL()) {
-        self.storageURL = storageURL
+    init(draftsDirectory: URL = DraftStore.defaultDraftsDirectory()) {
+        self.draftsDirectory = draftsDirectory
         try? FileManager.default.createDirectory(
-            at: storageURL.deletingLastPathComponent(),
+            at: draftsDirectory,
             withIntermediateDirectories: true
         )
-        self.currentDraft = Self.loadFromDisk(url: storageURL)
+        Self.migrateLegacyDraftIfNeeded(into: draftsDirectory)
+        self.drafts = Self.loadAllFromDisk(url: draftsDirectory)
+    }
+
+    func draft(forRoadId roadId: String) -> Draft? {
+        drafts.first { $0.roadId == roadId }
+    }
+
+    func draft(id: UUID) -> Draft? {
+        drafts.first { $0.id == id }
     }
 
     func save(_ draft: Draft) {
@@ -164,17 +174,43 @@ final class DraftStore: ObservableObject {
             encoder.dateEncodingStrategy = .iso8601
             encoder.outputFormatting = [.prettyPrinted]
             let data = try encoder.encode(updated)
-            try data.write(to: storageURL, options: [.atomic])
-            currentDraft = updated
+            try data.write(to: fileURL(for: updated.id), options: [.atomic])
+            if let i = drafts.firstIndex(where: { $0.id == updated.id }) {
+                drafts[i] = updated
+            } else {
+                drafts.append(updated)
+            }
         } catch {
             print("[BackroadStatus] Failed to persist draft: \(error)")
         }
     }
 
-    func discard() {
-        try? FileManager.default.removeItem(at: storageURL)
+    /// Discards a single draft and its referenced photo bytes.
+    func discard(id: UUID) {
+        let gonePhotos = drafts.first(where: { $0.id == id })?.photos.map(\.id) ?? []
+        try? FileManager.default.removeItem(at: fileURL(for: id))
+        drafts.removeAll { $0.id == id }
+        // Only remove photo bytes if no surviving draft still references
+        // them (shouldn't happen under current rules — photo ids are draft-
+        // local — but belt and suspenders in case a future caller shares).
+        let stillReferenced = Set(drafts.flatMap { $0.photos.map(\.id) })
+        for pid in gonePhotos where !stillReferenced.contains(pid) {
+            removePhoto(id: pid)
+        }
+    }
+
+    /// Discards every draft on disk. Used by submit cleanup when it needs to
+    /// wipe the slate (tests, legacy fallback) — prefer `discard(id:)`.
+    func discardAll() {
+        for draft in drafts {
+            try? FileManager.default.removeItem(at: fileURL(for: draft.id))
+        }
         try? FileManager.default.removeItem(at: Self.photosDirectory())
-        currentDraft = nil
+        drafts = []
+    }
+
+    private func fileURL(for id: UUID) -> URL {
+        draftsDirectory.appendingPathComponent("\(id.uuidString).json")
     }
 
     // MARK: Photo bytes
@@ -203,15 +239,16 @@ final class DraftStore: ObservableObject {
         try? FileManager.default.removeItem(at: url)
     }
 
-    /// Prunes photo files that are no longer referenced by the given set of
-    /// ids. Called after each draft save so photos the user removed don't
-    /// linger on disk.
-    func pruneOrphanPhotos(keeping ids: Set<UUID>) {
+    /// Prunes photo files not referenced by any current draft. Call after a
+    /// save/discard so removed photos don't linger on disk. The union is
+    /// taken across every draft: a photo id is kept if *any* draft uses it.
+    func pruneOrphanPhotos(extraKeep: Set<UUID> = []) {
         let dir = Self.photosDirectory()
+        let referenced = Set(drafts.flatMap { $0.photos.map(\.id) }).union(extraKeep)
         guard let contents = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
         for url in contents {
             let stem = url.deletingPathExtension().lastPathComponent
-            if let uuid = UUID(uuidString: stem), !ids.contains(uuid) {
+            if let uuid = UUID(uuidString: stem), !referenced.contains(uuid) {
                 try? FileManager.default.removeItem(at: url)
             }
         }
@@ -219,12 +256,12 @@ final class DraftStore: ObservableObject {
 
     // MARK: Storage
 
-    nonisolated static func defaultStorageURL() -> URL {
+    nonisolated static func defaultDraftsDirectory() -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         return base
             .appendingPathComponent("BackroadStatus", isDirectory: true)
-            .appendingPathComponent("draft.json")
+            .appendingPathComponent("Drafts", isDirectory: true)
     }
 
     nonisolated static func photosDirectory() -> URL {
@@ -235,22 +272,46 @@ final class DraftStore: ObservableObject {
             .appendingPathComponent("DraftPhotos", isDirectory: true)
     }
 
-    private static func loadFromDisk(url: URL) -> Draft? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return try? decoder.decode(Draft.self, from: data)
+    /// Legacy single-draft path (`BackroadStatus/draft.json`). If it still
+    /// exists on first launch after upgrade, slide it into the drafts
+    /// directory keyed by its own id so the user doesn't lose work.
+    private static func legacyDraftURL() -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base
+            .appendingPathComponent("BackroadStatus", isDirectory: true)
+            .appendingPathComponent("draft.json")
     }
 
-    /// Non-isolated synchronous peek at the on-disk draft (if any). Lets the
-    /// composer decide on its *initial* render whether to surface the resume
-    /// alert without needing to hop onto the main actor first — the file
-    /// read is just a few hundred bytes of JSON.
-    nonisolated static func peekDraftOnDisk() -> Draft? {
-        let url = defaultStorageURL()
-        guard let data = try? Data(contentsOf: url) else { return nil }
+    private static func migrateLegacyDraftIfNeeded(into directory: URL) {
+        let legacy = legacyDraftURL()
+        guard FileManager.default.fileExists(atPath: legacy.path) else { return }
+        defer { try? FileManager.default.removeItem(at: legacy) }
+        guard let data = try? Data(contentsOf: legacy) else { return }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return try? decoder.decode(Draft.self, from: data)
+        guard let draft = try? decoder.decode(Draft.self, from: data) else { return }
+        let dest = directory.appendingPathComponent("\(draft.id.uuidString).json")
+        // If a drafts/<id>.json already exists we leave it in place — the
+        // live file is newer than whatever the legacy slot held.
+        guard !FileManager.default.fileExists(atPath: dest.path) else { return }
+        try? data.write(to: dest, options: [.atomic])
+    }
+
+    nonisolated private static func loadAllFromDisk(url: URL) -> [Draft] {
+        guard let contents = try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil) else { return [] }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return contents
+            .filter { $0.pathExtension == "json" }
+            .compactMap { try? decoder.decode(Draft.self, from: Data(contentsOf: $0)) }
+            .sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    /// Non-isolated synchronous peek at the drafts on disk. Lets the
+    /// composer decide on its initial render whether a same-road draft
+    /// exists without needing to hop onto the main actor first.
+    nonisolated static func peekDrafts() -> [Draft] {
+        loadAllFromDisk(url: defaultDraftsDirectory())
     }
 }

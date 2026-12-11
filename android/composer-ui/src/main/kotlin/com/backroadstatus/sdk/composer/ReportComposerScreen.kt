@@ -178,13 +178,6 @@ fun BackroadStatusReportScreen(
     var draftActive by remember { mutableStateOf(false) }
     var pendingDraftSaveJob by remember { mutableStateOf<Job?>(null) }
     var cachedRoadDetail by remember { mutableStateOf<RoadDetail?>(null) }
-    var pendingResumePrompt by remember {
-        mutableStateOf<Draft?>(
-            DraftStore.peekDraftOnDisk(context)
-                ?.takeIf { it.roadId != roadId }
-                ?.takeIf { it.hasMeaningfulContent() },
-        )
-    }
     var showCancelDialog by remember { mutableStateOf(false) }
     var geometry by remember { mutableStateOf(RoadGeometry(emptyList(), emptyList())) }
     val photos = remember { mutableStateListOf<DraftPhotoState>() }
@@ -257,60 +250,53 @@ fun BackroadStatusReportScreen(
     LaunchedEffect(Unit) { draftStoreState.value = DraftStore.shared(context) }
     val draftStore = draftStoreState.value
 
-    // --- First load: apply draft, then load road ---
+    // --- First load: apply draft for this road if one exists, then load road ---
     LaunchedEffect(currentRoadId, draftStore) {
         if (draftStore == null) return@LaunchedEffect
-        val existing = draftStore.currentDraft
-        when {
-            existing == null || !existing.hasMeaningfulContent() -> {
-                if (existing != null) draftStore.discard()
-                draftStore.pruneOrphanPhotos(emptySet())
-                draftActive = true
-            }
-            existing.roadId != currentRoadId -> {
-                draftActive = false
-                pendingResumePrompt = existing
-            }
-            else -> {
-                draftStore.pruneOrphanPhotos(existing.photos.map { it.id }.toSet())
-                applyDraft(
-                    draft = existing,
-                    draftStore = draftStore,
-                    assignRoadName = { roadNameState = it },
-                    assignCached = { cachedRoadDetail = it },
-                    applyRoadDetail = { d ->
-                        applyRoadDetailInto(
-                            detail = d,
-                            roadName = { n -> if (roadNameState.isEmpty() || roadNameState != n) roadNameState = n },
-                            setGeometry = { g -> geometry = g },
-                            setRoadConditions = { c -> roadConditions = c },
-                            mergeFeatures = { fs -> mergeFeatures(fs, discoveredFeatures) },
-                            setCachedRoadDetail = { cd -> cachedRoadDetail = cd },
-                            verifyValues = verifyValues,
-                            updateVerifyValues = { v -> verifyValues = v },
-                        )
-                    },
-                    assignDraftId = { draftId = it },
-                    assignDraftCreated = { draftCreatedAt = it },
-                    assignSubmissionId = { clientSubmissionId = it },
-                    assignReportDate = { reportDate = Date(it) },
-                    assignDescription = { description = it },
-                    assignStartStep = { startStep = it },
-                    conditions = conditions,
-                    assignVerifyMode = { verifyMode = it },
-                    assignVerifyValues = { verifyValues = it },
-                    featureStatuses = featureStatuses,
-                    featureChangeTypes = featureChangeTypes,
-                    featureChangeComments = featureChangeComments,
-                    featureRemoved = featureRemoved,
-                    createdFeaturesOut = createdFeatures,
-                    vehiclesOut = vehicles,
-                    assignSliderValues = { sliderValues = it },
-                    photosOut = photos,
-                )
-                draftActive = true
-            }
+        val existing = draftStore.draft(forRoadId = currentRoadId)
+        if (existing != null && existing.hasMeaningfulContent()) {
+            applyDraft(
+                draft = existing,
+                draftStore = draftStore,
+                assignRoadName = { roadNameState = it },
+                assignCached = { cachedRoadDetail = it },
+                applyRoadDetail = { d ->
+                    applyRoadDetailInto(
+                        detail = d,
+                        roadName = { n -> if (roadNameState.isEmpty() || roadNameState != n) roadNameState = n },
+                        setGeometry = { g -> geometry = g },
+                        setRoadConditions = { c -> roadConditions = c },
+                        mergeFeatures = { fs -> mergeFeatures(fs, discoveredFeatures) },
+                        setCachedRoadDetail = { cd -> cachedRoadDetail = cd },
+                        verifyValues = verifyValues,
+                        updateVerifyValues = { v -> verifyValues = v },
+                    )
+                },
+                assignDraftId = { draftId = it },
+                assignDraftCreated = { draftCreatedAt = it },
+                assignSubmissionId = { clientSubmissionId = it },
+                assignReportDate = { reportDate = Date(it) },
+                assignDescription = { description = it },
+                assignStartStep = { startStep = it },
+                conditions = conditions,
+                assignVerifyMode = { verifyMode = it },
+                assignVerifyValues = { verifyValues = it },
+                featureStatuses = featureStatuses,
+                featureChangeTypes = featureChangeTypes,
+                featureChangeComments = featureChangeComments,
+                featureRemoved = featureRemoved,
+                createdFeaturesOut = createdFeatures,
+                vehiclesOut = vehicles,
+                assignSliderValues = { sliderValues = it },
+                photosOut = photos,
+            )
         }
+        // Drafts for other roads stay on disk untouched — they live in the
+        // Pending Bulletins list. Prune any orphaned photo bytes (e.g.
+        // app kill between pick and save) now that we know what every
+        // live draft references.
+        draftStore.pruneOrphanPhotos(photos.map { it.id }.toSet())
+        draftActive = true
 
         loadFullRoad(
             context = context,
@@ -378,7 +364,10 @@ fun BackroadStatusReportScreen(
                     )
                     withContext(Dispatchers.IO) { draftStore.save(snapshot) }
                 } else {
-                    withContext(Dispatchers.IO) { draftStore.discard() }
+                    withContext(Dispatchers.IO) {
+                        draftStore.discard(id = draftId)
+                        draftStore.pruneOrphanPhotos()
+                    }
                 }
             }
             .collect {}
@@ -491,7 +480,8 @@ fun BackroadStatusReportScreen(
                 onShowDialog = { showCancelDialog = true },
                 onDiscardAndDismiss = {
                     pendingDraftSaveJob?.cancel()
-                    draftStore?.discard()
+                    draftStore?.discard(id = draftId)
+                    draftStore?.pruneOrphanPhotos()
                     onDismiss()
                 },
                 onPlainDismiss = onDismiss,
@@ -516,65 +506,61 @@ fun BackroadStatusReportScreen(
                     ) { Text("Cancel") }
                 },
                 actions = {
-                    if (pendingResumePrompt == null) {
-                        TextButton(
-                            enabled = canSubmit,
-                            onClick = {
-                                scope.launch {
-                                    submit(
-                                        context = context,
-                                        verifyMode = verifyMode,
-                                        geometry = geometry,
-                                        verifyValues = verifyValues,
-                                        roadConditions = roadConditions,
-                                        conditions = conditions.toList(),
-                                        startStep = startStep,
-                                        photos = photos.toList(),
-                                        pathId = currentRoadId,
-                                        reportDate = reportDate,
-                                        description = description,
-                                        vehicles = vehicles.toList(),
-                                        discoveredFeatures = discoveredFeatures.toList(),
-                                        featureStatuses = featureStatuses.toMap(),
-                                        featureChangeTypes = featureChangeTypes.toMap(),
-                                        featureChangeComments = featureChangeComments.toMap(),
-                                        featureRemoved = featureRemoved.toMap(),
-                                        createdFeatures = createdFeatures.toList(),
-                                        clientSubmissionId = clientSubmissionId,
-                                        roadName = roadNameState,
-                                        draftSnapshot = buildDraftSnapshot(
-                                            draftId, clientSubmissionId, currentRoadId, roadNameState,
-                                            draftCreatedAt, reportDate, description, startStep,
-                                            conditions.toList(), verifyMode, verifyValues,
-                                            featureStatuses.toMap(), featureChangeTypes.toMap(),
-                                            featureChangeComments.toMap(), featureRemoved.toMap(),
-                                            createdFeatures.toList(), vehicles.toList(),
-                                            photos.map { DraftPhotoMeta(it.id, it.caption, it.reference) },
-                                            cachedRoadDetail,
-                                        ),
-                                        setBusy = { busy = it },
-                                        setError = { errorMessage = it },
-                                        setSubmittedId = { submittedId = it },
-                                        setQueuedMessage = { queuedMessage = it },
-                                        clearDraft = {
-                                            pendingDraftSaveJob?.cancel()
-                                            draftStore?.discard()
-                                            draftActive = false
-                                        },
-                                        onDone = { onDismiss() },
-                                    )
-                                }
-                            },
-                        ) { Text(if (busy) "Submitting…" else "Submit") }
-                    }
+                    TextButton(
+                        enabled = canSubmit,
+                        onClick = {
+                            scope.launch {
+                                submit(
+                                    context = context,
+                                    verifyMode = verifyMode,
+                                    geometry = geometry,
+                                    verifyValues = verifyValues,
+                                    roadConditions = roadConditions,
+                                    conditions = conditions.toList(),
+                                    startStep = startStep,
+                                    photos = photos.toList(),
+                                    pathId = currentRoadId,
+                                    reportDate = reportDate,
+                                    description = description,
+                                    vehicles = vehicles.toList(),
+                                    discoveredFeatures = discoveredFeatures.toList(),
+                                    featureStatuses = featureStatuses.toMap(),
+                                    featureChangeTypes = featureChangeTypes.toMap(),
+                                    featureChangeComments = featureChangeComments.toMap(),
+                                    featureRemoved = featureRemoved.toMap(),
+                                    createdFeatures = createdFeatures.toList(),
+                                    clientSubmissionId = clientSubmissionId,
+                                    roadName = roadNameState,
+                                    draftSnapshot = buildDraftSnapshot(
+                                        draftId, clientSubmissionId, currentRoadId, roadNameState,
+                                        draftCreatedAt, reportDate, description, startStep,
+                                        conditions.toList(), verifyMode, verifyValues,
+                                        featureStatuses.toMap(), featureChangeTypes.toMap(),
+                                        featureChangeComments.toMap(), featureRemoved.toMap(),
+                                        createdFeatures.toList(), vehicles.toList(),
+                                        photos.map { DraftPhotoMeta(it.id, it.caption, it.reference) },
+                                        cachedRoadDetail,
+                                    ),
+                                    setBusy = { busy = it },
+                                    setError = { errorMessage = it },
+                                    setSubmittedId = { submittedId = it },
+                                    setQueuedMessage = { queuedMessage = it },
+                                    clearDraft = {
+                                        pendingDraftSaveJob?.cancel()
+                                        draftStore?.discard(id = draftId)
+                                        draftStore?.pruneOrphanPhotos()
+                                        draftActive = false
+                                    },
+                                    onDone = { onDismiss() },
+                                )
+                            }
+                        },
+                    ) { Text(if (busy) "Submitting…" else "Submit") }
                 },
             )
         },
     ) { innerPadding ->
-        if (pendingResumePrompt != null) {
-            Box(modifier = Modifier.padding(innerPadding).fillMaxSize().background(MaterialTheme.colorScheme.surface))
-        } else {
-            Column(
+        Column(
                 modifier = Modifier
                     .padding(innerPadding)
                     .fillMaxSize()
@@ -744,7 +730,7 @@ fun BackroadStatusReportScreen(
                     }
 
                     DraftFooter(
-                        visible = draftActive && draftStore?.currentDraft?.roadId == currentRoadId,
+                        visible = draftActive && draftStore?.draft(forRoadId = currentRoadId) != null,
                         onSaveForLater = {
                             pendingDraftSaveJob?.cancel()
                             if (draftActive && draftStore != null) {
@@ -764,91 +750,16 @@ fun BackroadStatusReportScreen(
                         },
                         onDiscard = {
                             pendingDraftSaveJob?.cancel()
-                            draftStore?.discard()
+                            draftStore?.discard(id = draftId)
+                            draftStore?.pruneOrphanPhotos()
                             onDismiss()
                         },
                     )
                 }
             }
-        }
     }
 
     // --- Dialogs & sheets ---
-    val existingDraft = pendingResumePrompt
-    if (existingDraft != null) {
-        AlertDialog(
-            onDismissRequest = { pendingResumePrompt = null },
-            title = { Text("Unfinished draft") },
-            text = {
-                val name = existingDraft.roadName ?: "another road"
-                Text("You have an unfinished report for $name. Resume where you left off, or discard it to start a new report here?")
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    pendingResumePrompt = null
-                    if (existingDraft.roadId != currentRoadId) {
-                        geometry = RoadGeometry(emptyList(), emptyList())
-                        roadConditions = emptyList()
-                        discoveredFeatures.clear()
-                        roadNameState = ""
-                        currentRoadId = existingDraft.roadId
-                    }
-                    draftStoreState.value?.let { ds ->
-                        applyDraft(
-                            draft = existingDraft,
-                            draftStore = ds,
-                            assignRoadName = { roadNameState = it },
-                            assignCached = { cachedRoadDetail = it },
-                            applyRoadDetail = { d ->
-                                applyRoadDetailInto(
-                                    detail = d,
-                                    roadName = { n -> if (roadNameState.isEmpty() || roadNameState != n) roadNameState = n },
-                                    setGeometry = { g -> geometry = g },
-                                    setRoadConditions = { c -> roadConditions = c },
-                                    mergeFeatures = { fs -> mergeFeatures(fs, discoveredFeatures) },
-                                    setCachedRoadDetail = { cd -> cachedRoadDetail = cd },
-                                    verifyValues = verifyValues,
-                                    updateVerifyValues = { v -> verifyValues = v },
-                                )
-                            },
-                            assignDraftId = { draftId = it },
-                            assignDraftCreated = { draftCreatedAt = it },
-                            assignSubmissionId = { clientSubmissionId = it },
-                            assignReportDate = { reportDate = Date(it) },
-                            assignDescription = { description = it },
-                            assignStartStep = { startStep = it },
-                            conditions = conditions,
-                            assignVerifyMode = { verifyMode = it },
-                            assignVerifyValues = { verifyValues = it },
-                            featureStatuses = featureStatuses,
-                            featureChangeTypes = featureChangeTypes,
-                            featureChangeComments = featureChangeComments,
-                            featureRemoved = featureRemoved,
-                            createdFeaturesOut = createdFeatures,
-                            vehiclesOut = vehicles,
-                            assignSliderValues = { sliderValues = it },
-                            photosOut = photos,
-                        )
-                        draftActive = true
-                    }
-                }) { Text("Resume") }
-            },
-            dismissButton = {
-                Row {
-                    TextButton(onClick = {
-                        pendingResumePrompt = null
-                        draftStore?.discard()
-                        draftActive = true
-                    }) { Text("Discard") }
-                    TextButton(onClick = {
-                        pendingResumePrompt = null
-                        onDismiss()
-                    }) { Text("Cancel") }
-                }
-            },
-        )
-    }
-
     if (showCancelDialog) {
         AlertDialog(
             onDismissRequest = { showCancelDialog = false },
@@ -877,7 +788,8 @@ fun BackroadStatusReportScreen(
                 Row {
                     TextButton(onClick = {
                         showCancelDialog = false
-                        draftStore?.discard()
+                        draftStore?.discard(id = draftId)
+                        draftStore?.pruneOrphanPhotos()
                         onDismiss()
                     }) { Text("Discard") }
                     TextButton(onClick = { showCancelDialog = false }) { Text("Keep editing") }

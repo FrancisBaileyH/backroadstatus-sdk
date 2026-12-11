@@ -14,9 +14,8 @@ data class RoadDetail(
     val id: String,
     val name: String,
     /**
-     * `[lon, lat]` pairs along the road from start to end. For
-     * MultiLineString responses, condition segments are concatenated with
-     * seam-dedupe so this stays a single ordered path.
+     * `[lon, lat]` pairs along the road from start to end. Condition segments
+     * are concatenated with seam-dedupe so this stays a single ordered path.
      */
     val coordinates: List<List<Double>>,
     /** Road features (gates, bridges, washouts, etc.) attached to this road. */
@@ -27,6 +26,45 @@ data class RoadDetail(
      * leading into that point.
      */
     val conditions: List<RoadConditionPoint> = emptyList(),
+    // Defaults let entries cached by an older SDK still deserialize after upgrade.
+    val aliases: List<String> = emptyList(),
+    val location: String? = null,
+    val region: String? = null,
+    /** Permit holder / operator of record, when published by the server. */
+    val owner: String? = null,
+    /** Markdown-safe free-form description. Field name matches the API. */
+    val roadDescription: String? = null,
+    /** Road length in metres. 0 when absent. */
+    val lengthMeters: Double = 0.0,
+    /** Epoch ms of the most recent condition report; `0` means none. */
+    val lastConditionUpdateMillis: Long = 0,
+    val notices: List<RoadNotice> = emptyList(),
+    /**
+     * Condition segments in road order. Server-authoritative shape — the
+     * per-coord [conditions] above are derived from the MultiLineString
+     * sub-lines and preserved for composer compatibility.
+     */
+    val conditionSegments: List<RoadConditionSegment> = emptyList(),
+)
+
+@Serializable
+data class RoadNotice(
+    val title: String,
+    val message: String,
+    /** Wire enum: `WARNING`, `INFO`. Plain string for forward-compat. */
+    val type: String,
+    /** Wire enum: `GENERAL`, `DEACTIVATION`, `CLOSURE`, `ACCESS_CHANGE`. */
+    val category: String,
+)
+
+@Serializable
+data class RoadConditionSegment(
+    /** Wire enum name (see [Condition]). */
+    val condition: String,
+    val startMeters: Double,
+    val endMeters: Double,
+    /** Epoch ms of the most recent report that produced this segment. */
+    val lastUpdatedAtMillis: Long,
 )
 
 @Serializable
@@ -78,6 +116,17 @@ data class Bulletin(
     val photos: List<BulletinPhoto> = emptyList(),
     val vehicles: List<BulletinVehicle> = emptyList(),
 )
+
+@Serializable
+data class BulletinPage(
+    val items: List<Bulletin> = emptyList(),
+    val page: Int,
+    val pageSize: Int,
+    val totalItems: Long,
+    val totalPages: Int,
+) {
+    val hasMore: Boolean get() = page + 1 < totalPages
+}
 
 @Serializable
 data class BulletinConditionRating(
@@ -222,7 +271,6 @@ data class ProfileContributions(
 
 @Serializable
 data class ProfileVehicle(
-    val id: String,
     val name: String,
     /**
      * [VehicleCategory] wire name ("SUV", "TRUCK", …). Kept as plain
@@ -231,4 +279,5 @@ data class ProfileVehicle(
      */
     val category: String,
     val description: String? = null,
+    val photoUrl: String? = null,
 )

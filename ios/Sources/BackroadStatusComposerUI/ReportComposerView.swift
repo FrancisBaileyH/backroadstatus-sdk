@@ -83,9 +83,6 @@ struct ReportComposerView<Map: View>: View {
     /// fetch has succeeded (or we loaded one from the resumed draft),
     /// at which point save-and-resume works offline.
     @State private var cachedRoadDetail: RoadDetail?
-    /// The off-road draft (if any) we're asking the user to decide about.
-    /// Non-nil surfaces the alert on composer open.
-    @State private var pendingResumePrompt: Draft?
     /// Toggled when the user taps Cancel with in-progress work — surfaces a
     /// confirmation dialog so they can pick "Save for later" vs "Discard".
     @State private var showCancelDialog: Bool = false
@@ -152,12 +149,6 @@ struct ReportComposerView<Map: View>: View {
         self.onRevert = onRevert
         self.mapBuilder = mapBuilder
         _roadName = State(initialValue: "")
-        // Pre-seed the resume prompt synchronously so an off-road draft
-        // shows the alert on the very first render — no brief flash of the
-        // new road's loading state behind the alert.
-        if let existing = DraftStore.peekDraftOnDisk(), existing.roadId != roadId {
-            _pendingResumePrompt = State(initialValue: existing)
-        }
         // Geometry starts empty. `loadFullRoad()` populates it from
         // `GeometryStore` (pre-downloaded with the offline pack) on cache
         // hit, then background-refreshes from the live API.
@@ -360,30 +351,18 @@ struct ReportComposerView<Map: View>: View {
 
     var body: some View {
         NavigationStack {
-            Group {
-                if pendingResumePrompt != nil {
-                    // Keep the composer hidden until the user resolves the
-                    // Resume / Discard prompt — otherwise they'd see Road B's
-                    // loading state flash behind the alert for the half-second
-                    // before `.task` fires.
-                    Color(uiColor: .systemGroupedBackground).ignoresSafeArea()
-                } else {
-                    composerContent
-                }
-            }
+            composerContent
             .navigationTitle("Create report")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { handleCancelTap() }.disabled(busy)
                 }
-                if pendingResumePrompt == nil {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button(busy ? "Submitting…" : "Submit") {
-                            Task { await submit() }
-                        }
-                        .disabled(!canSubmit)
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(busy ? "Submitting…" : "Submit") {
+                        Task { await submit() }
                     }
+                    .disabled(!canSubmit)
                 }
                 // TextEditor swallows scroll gestures, so .scrollDismissesKeyboard
                 // doesn't reach it. A Done button on the keyboard accessory bar
@@ -397,21 +376,6 @@ struct ReportComposerView<Map: View>: View {
                         )
                     }
                 }
-            }
-            .alert(
-                "Unfinished draft",
-                isPresented: Binding(
-                    get: { pendingResumePrompt != nil },
-                    set: { if !$0 { pendingResumePrompt = nil } }
-                ),
-                presenting: pendingResumePrompt
-            ) { draft in
-                Button("Resume") { resumeDraft(draft) }
-                Button("Discard", role: .destructive) { discardOtherDraftAndContinue() }
-                Button("Cancel", role: .cancel) { dismiss() }
-            } message: { draft in
-                let name = draft.roadName ?? "another road"
-                Text("You have an unfinished report for \(name). Resume where you left off, or discard it to start a new report here?")
             }
             .confirmationDialog(
                 "Save your work?",
@@ -1167,12 +1131,11 @@ struct ReportComposerView<Map: View>: View {
     // MARK: Draft footer
 
     /// Footer section that surfaces when the composer is actively holding a
-    /// draft for this road. The different-road case is now handled by the
-    /// Resume / Discard alert on open, so we only need a simple discard
-    /// here for the user to blow their own work away mid-composition.
+    /// draft for this road — lets the user blow their own work away or
+    /// explicitly save-and-dismiss mid-composition.
     @ViewBuilder
     private var draftFooter: some View {
-        if draftActive, draftStore.currentDraft?.roadId == roadId {
+        if draftActive, draftStore.draft(forRoadId: roadId) != nil {
             groupedSection(footer: {
                 Text("Your changes are saved automatically. Save and continue later to come back to this report, or discard it to throw it away.")
             }) {
@@ -1197,7 +1160,8 @@ struct ReportComposerView<Map: View>: View {
     private func discardDraft() {
         pendingDraftSave?.cancel()
         pendingDraftSave = nil
-        draftStore.discard()
+        draftStore.discard(id: draftId)
+        draftStore.pruneOrphanPhotos()
     }
 
     /// Flushes any pending debounced save synchronously so the latest
@@ -1241,7 +1205,7 @@ struct ReportComposerView<Map: View>: View {
 
     private var hasInProgressWork: Bool {
         guard draftActive else { return false }
-        if draftStore.currentDraft?.roadId == roadId { return true }
+        if draftStore.draft(forRoadId: roadId) != nil { return true }
         return !description.isEmpty
             || !conditions.isEmpty
             || !createdFeatures.isEmpty
@@ -1612,28 +1576,21 @@ struct ReportComposerView<Map: View>: View {
     }
 
     /// Called once on `.task`. If a stored draft matches this road, restore
-    /// everything; if it's for another road, leave it alone (don't save on
-    /// top of the other road's work). If no draft exists, we're free to
-    /// save on first change.
+    /// everything; otherwise this is a fresh composer and we claim a new
+    /// draft slot that will start saving on first change. Drafts for other
+    /// roads stay on disk untouched — they live in the Pending Bulletins
+    /// list and are the user's to resume or discard independently.
     @MainActor
     private func loadDraftIfAny() {
-        guard let draft = draftStore.currentDraft else {
-            // Still prune — a previous app-kill between pick and save can
-            // leave photo bytes on disk that no current draft references.
-            draftStore.pruneOrphanPhotos(keeping: [])
+        if let draft = draftStore.draft(forRoadId: roadId) {
+            applyDraft(draft)
+        } else {
             draftActive = true
-            return
         }
-        guard draft.roadId == roadId else {
-            // Different-road draft exists. Pause draft-saving for this slot
-            // and surface the Resume / Discard / Cancel alert; the user
-            // picks what happens next.
-            draftActive = false
-            pendingResumePrompt = draft
-            return
-        }
-        draftStore.pruneOrphanPhotos(keeping: Set(draft.photos.map(\.id)))
-        applyDraft(draft)
+        // Prune any photo bytes no live draft references (e.g. an app kill
+        // between pick and save left orphan files, or a discard elsewhere
+        // dropped a photo this slot never referenced).
+        draftStore.pruneOrphanPhotos(extraKeep: Set(photos.map(\.id)))
     }
 
     /// Applies a draft that matches the current `roadId` into composer state.
@@ -1685,40 +1642,11 @@ struct ReportComposerView<Map: View>: View {
         reuploadPendingPhotosIfOnline()
     }
 
-    /// Switch the composer to the draft's road. The `.onChange(of: roadId)`
-    /// observer wipes road-dependent state and re-fetches geometry; this
-    /// method applies the draft body once the switch is queued.
-    @MainActor
-    private func resumeDraft(_ draft: Draft) {
-        pendingResumePrompt = nil
-        if draft.roadId != roadId {
-            // Clear state that depends on the previous road so re-fetch
-            // starts from a clean slate before applying the draft.
-            geometry = RoadGeometry(coordinates: [], cumulativeDistances: [])
-            roadConditions = []
-            discoveredFeatures = []
-            roadName = ""
-            roadId = draft.roadId
-        }
-        applyDraft(draft)
-    }
-
-    /// Discard the alert-presented draft and claim the draft slot for the
-    /// current road so new edits start saving immediately.
-    @MainActor
-    private func discardOtherDraftAndContinue() {
-        pendingResumePrompt = nil
-        draftStore.discard()
-        draftActive = true
-        // Nudge a save so the slot now reflects this road even before the
-        // user makes an edit.
-        scheduleDraftSave()
-    }
-
     private func clearDraftAfterSubmit() {
         pendingDraftSave?.cancel()
         pendingDraftSave = nil
-        DraftStore.shared.discard()
+        DraftStore.shared.discard(id: draftId)
+        DraftStore.shared.pruneOrphanPhotos()
         draftActive = false
     }
 

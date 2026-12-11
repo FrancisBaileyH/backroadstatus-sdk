@@ -102,6 +102,22 @@ class BackroadStatus private constructor() {
     }
 
     /**
+     * One page of bulletins for the given road, newest first. Server clamps
+     * [pageSize] to [1, 100] and [page] to >= 0; defaults mirror the server
+     * (`pageSize = 20`). Not cached offline — call sites should surface the
+     * resulting error when the network is unreachable.
+     */
+    suspend fun bulletinsForPath(
+        context: Context,
+        id: String,
+        page: Int = 0,
+        pageSize: Int = 20,
+    ): BulletinPage {
+        val config = requireConfig()
+        return api.bulletinsForPath(tokenProvider(context), config.issuer, id, page, pageSize)
+    }
+
+    /**
      * Captures `auth` and `config` in a closure the API layer invokes to
      * fetch a bearer token — once at the start of each request, and again
      * (with `forceRefresh = true`) only when the first attempt comes back

@@ -4,6 +4,9 @@ import android.content.Context
 import android.util.Log
 import com.backroadstatus.sdk.core.RoadDetail
 import com.backroadstatus.sdk.core.VehicleCategory
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
@@ -81,42 +84,65 @@ data class Draft(
 )
 
 /**
- * Single-draft store backed by a single JSON file in app internal storage.
+ * Multi-draft store backed by one JSON file per draft under
+ * `BackroadStatus/Drafts/<draftId>.json` in app internal storage.
  *
- * The SDK enforces "one draft at a time" so the composer doesn't have to
- * juggle a list — a draft either exists or it doesn't. If the user tries
- * to start a report on a road that doesn't match the existing draft, the
- * composer prompts them (handled in `ReportComposerScreen`, not here).
+ * One draft per road is the rule: the composer looks up by `roadId` when
+ * opening, so two reports for the same road share a single draft slot and
+ * auto-resume. Different roads can each have their own in-flight draft,
+ * which is what lets the Pending Bulletins view list them.
  */
 class DraftStore internal constructor(
-    private val storageFile: File,
+    private val draftsDirectory: File,
     private val photosDirectory: File,
 ) {
-    @Volatile
-    private var _currentDraft: Draft? = null
-    val currentDraft: Draft? get() = _currentDraft
+    private val _drafts = MutableStateFlow<List<Draft>>(emptyList())
+    val drafts: StateFlow<List<Draft>> = _drafts.asStateFlow()
 
     init {
-        storageFile.parentFile?.mkdirs()
-        _currentDraft = loadFromDisk(storageFile)
+        draftsDirectory.mkdirs()
+        migrateLegacyDraftIfNeeded(draftsDirectory)
+        _drafts.value = loadAllFromDisk(draftsDirectory)
     }
+
+    fun draft(forRoadId: String): Draft? = _drafts.value.firstOrNull { it.roadId == forRoadId }
+
+    fun draftById(id: String): Draft? = _drafts.value.firstOrNull { it.id == id }
 
     fun save(draft: Draft) {
         val updated = draft.copy(updatedAt = System.currentTimeMillis())
         try {
             val encoded = json.encodeToString(Draft.serializer(), updated)
-            storageFile.writeText(encoded, Charsets.UTF_8)
-            _currentDraft = updated
+            fileFor(updated.id).writeText(encoded, Charsets.UTF_8)
+            _drafts.value = _drafts.value.toMutableList().apply {
+                val i = indexOfFirst { it.id == updated.id }
+                if (i >= 0) set(i, updated) else add(updated)
+            }.sortedByDescending { it.updatedAt }
         } catch (t: Throwable) {
             Log.w("BackroadStatus", "Failed to persist draft: ${t.message}")
         }
     }
 
-    fun discard() {
-        storageFile.delete()
-        photosDirectory.deleteRecursively()
-        _currentDraft = null
+    /** Discards a single draft and its referenced photo bytes. */
+    fun discard(id: String) {
+        val gonePhotos = _drafts.value.firstOrNull { it.id == id }?.photos?.map { it.id }.orEmpty()
+        fileFor(id).delete()
+        _drafts.value = _drafts.value.filterNot { it.id == id }
+        // Only remove photo bytes if no surviving draft still references
+        // them — photo ids are draft-local today, but keep the check for
+        // forward safety.
+        val stillReferenced = _drafts.value.flatMap { it.photos.map { p -> p.id } }.toSet()
+        for (pid in gonePhotos) if (pid !in stillReferenced) removePhoto(pid)
     }
+
+    /** Discards every draft on disk. Prefer [discard] with a specific id. */
+    fun discardAll() {
+        for (d in _drafts.value) fileFor(d.id).delete()
+        photosDirectory.deleteRecursively()
+        _drafts.value = emptyList()
+    }
+
+    private fun fileFor(id: String): File = File(draftsDirectory, "$id.json")
 
     // Photo bytes
 
@@ -139,15 +165,16 @@ class DraftStore internal constructor(
     }
 
     /**
-     * Prunes photo files that are no longer referenced by the given set of
-     * ids. Called after each draft save so photos the user removed don't
-     * linger on disk.
+     * Prunes photo files not referenced by any current draft. Call after a
+     * save/discard so removed photos don't linger on disk. The union is
+     * taken across every draft: a photo id is kept if *any* draft uses it.
      */
-    fun pruneOrphanPhotos(keeping: Set<String>) {
+    fun pruneOrphanPhotos(extraKeep: Set<String> = emptySet()) {
         val contents = photosDirectory.listFiles() ?: return
+        val referenced = _drafts.value.flatMap { it.photos.map { p -> p.id } }.toSet() + extraKeep
         for (f in contents) {
             val stem = f.nameWithoutExtension
-            if (stem !in keeping) f.delete()
+            if (stem !in referenced) f.delete()
         }
     }
 
@@ -169,7 +196,7 @@ class DraftStore internal constructor(
                 instance?.let { return@withLock it }
                 val base = File(context.applicationContext.filesDir, "BackroadStatus")
                 val store = DraftStore(
-                    storageFile = File(base, "draft.json"),
+                    draftsDirectory = File(base, "Drafts"),
                     photosDirectory = File(base, "DraftPhotos"),
                 )
                 instance = store
@@ -180,17 +207,47 @@ class DraftStore internal constructor(
         fun sharedOrNull(): DraftStore? = instance
 
         /**
-         * Non-blocking synchronous peek at the on-disk draft (if any). Lets
-         * the composer decide on its initial render whether to surface the
-         * resume alert — the file read is just a few hundred bytes of JSON.
+         * Non-blocking synchronous peek at the drafts on disk. Lets the
+         * composer decide on its initial render whether a same-road draft
+         * exists without waiting for [shared] to resolve.
          */
-        fun peekDraftOnDisk(context: Context): Draft? {
-            val f = File(context.applicationContext.filesDir, "BackroadStatus/draft.json")
-            if (!f.exists()) return null
-            return loadFromDisk(f)
+        fun peekDrafts(context: Context): List<Draft> {
+            val dir = File(context.applicationContext.filesDir, "BackroadStatus/Drafts")
+            return loadAllFromDisk(dir)
         }
 
-        private fun loadFromDisk(file: File): Draft? {
+        private fun legacyDraftFile(base: File): File = File(base, "draft.json")
+
+        /**
+         * One-time migration from the legacy `BackroadStatus/draft.json`
+         * slot into the per-draft directory keyed by the draft's own id.
+         * If `Drafts/<id>.json` already holds a copy (unlikely) we keep
+         * the newer one.
+         */
+        private fun migrateLegacyDraftIfNeeded(draftsDir: File) {
+            val legacy = legacyDraftFile(draftsDir.parentFile ?: return)
+            if (!legacy.exists()) return
+            try {
+                val draft = loadDraftFile(legacy)
+                if (draft != null) {
+                    val dest = File(draftsDir, "${draft.id}.json")
+                    if (!dest.exists()) legacy.copyTo(dest, overwrite = false)
+                }
+            } catch (_: Throwable) {
+                // Even on failure, delete below — legacy slot can't stick
+                // around or we'll keep retrying migration every launch.
+            }
+            legacy.delete()
+        }
+
+        private fun loadAllFromDisk(dir: File): List<Draft> {
+            val files = dir.listFiles { f -> f.extension == "json" } ?: return emptyList()
+            return files
+                .mapNotNull { loadDraftFile(it) }
+                .sortedByDescending { it.updatedAt }
+        }
+
+        private fun loadDraftFile(file: File): Draft? {
             if (!file.exists()) return null
             return try {
                 json.decodeFromString(Draft.serializer(), file.readText(Charsets.UTF_8))

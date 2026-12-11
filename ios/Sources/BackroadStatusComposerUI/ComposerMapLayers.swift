@@ -40,12 +40,30 @@ enum ComposerMapLayers {
     /// ANDs `id != focusedPathId` into each condition tile layer's filter
     /// so the tile-rendered version of the focused road is hidden —
     /// the composer's overlay renders it instead.
+    ///
+    /// Snapshots each layer's pre-exclusion filter via
+    /// ``MapProvider/snapshotLayerFilter(layer:)`` so a later
+    /// ``includeFocusedPath(provider:)`` can restore it. Only meaningful on
+    /// the main app map, where the user eventually dismisses the focused
+    /// view and expects the road to re-render from tiles; the composer
+    /// sheet tears down its preview map entirely, so the snapshot is
+    /// harmless there.
     static func excludeFocusedPath(provider: MapProvider, pathId: String) {
         for layerId in BackroadStatusMapLayers.conditionLayerIds where provider.layerExists(id: layerId) {
+            try? provider.snapshotLayerFilter(layer: layerId)
             try? provider.addFilterCondition(
                 layer: layerId,
                 filter: ["!=", ["get", "id"], pathId]
             )
+        }
+    }
+
+    /// Reverses the mutation ``excludeFocusedPath(provider:pathId:)`` made.
+    /// Safe to call when no path is excluded — the underlying restore is a
+    /// no-op in that case.
+    static func includeFocusedPath(provider: MapProvider) {
+        for layerId in BackroadStatusMapLayers.conditionLayerIds where provider.layerExists(id: layerId) {
+            try? provider.restoreLayerFilterSnapshot(layer: layerId)
         }
     }
 

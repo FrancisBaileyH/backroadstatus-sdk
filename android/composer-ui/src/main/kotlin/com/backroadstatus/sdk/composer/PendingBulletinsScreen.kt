@@ -16,9 +16,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Inbox
 import androidx.compose.material.icons.filled.MoveToInbox
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.ReportProblem
-import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -50,17 +48,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
 /**
- * Drop-in list that surfaces every bulletin on disk that hasn't landed on
- * the server yet — both queued (retrying automatically) and failed
- * (parked after a non-retryable error).
+ * Drop-in list that surfaces every unsent bulletin on disk — both drafts
+ * the user is still composing and queued/failed submissions that haven't
+ * landed on the server.
  *
- * Tapping a row opens an action dialog: Edit prefills the composer from
- * the row's stored draft snapshot, Retry re-attempts the submission, and
- * Discard drops it. Edit is disabled for legacy entries that predate the
- * draft-snapshot change.
- *
- * Takes the same `mapBuilder` as [BackroadStatusReportScreen] so it can
- * present the composer sheet for the Edit flow using the host's map SDK.
+ * Tapping a draft resumes the composer on that road. Tapping a queued or
+ * failed submission opens an action dialog (Edit, Retry, Discard). Drafts
+ * and submissions are merged into a single list sorted newest-first.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -81,9 +75,17 @@ fun BackroadStatusPendingBulletinsScreen(
     val queue = queueState.value
     val draftStore = draftStoreState.value
     val pending by (queue?.pending ?: MutableStateFlow(emptyList())).collectAsState()
+    val drafts by (draftStore?.drafts ?: MutableStateFlow(emptyList())).collectAsState()
+
+    val items: List<PendingItem> = remember(pending, drafts) {
+        val merged = drafts.map { PendingItem.DraftItem(it) } +
+            pending.map { PendingItem.SubmissionItem(it) }
+        merged.sortedByDescending { it.sortKey }
+    }
 
     var actionSheetTarget by remember { mutableStateOf<PendingSubmission?>(null) }
-    var discardConfirmTarget by remember { mutableStateOf<PendingSubmission?>(null) }
+    var discardSubmissionTarget by remember { mutableStateOf<PendingSubmission?>(null) }
+    var discardDraftTarget by remember { mutableStateOf<Draft?>(null) }
     var draftConflictTarget by remember { mutableStateOf<PendingSubmission?>(null) }
     var missingSnapshotMessage by remember { mutableStateOf<String?>(null) }
     var editingDraft by remember { mutableStateOf<String?>(null) } // roadId
@@ -96,13 +98,13 @@ fun BackroadStatusPendingBulletinsScreen(
             )
         },
     ) { padding ->
-        if (pending.isEmpty()) {
+        if (items.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Icon(Icons.Filled.Inbox, contentDescription = null, modifier = Modifier.size(56.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     Text("Nothing pending", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "Submissions waiting to send, or that failed to send, will show up here.",
+                        "Drafts you're working on, and submissions waiting to send, will show up here.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -113,18 +115,25 @@ fun BackroadStatusPendingBulletinsScreen(
                 modifier = Modifier.fillMaxSize().padding(padding),
                 contentPadding = PaddingValues(vertical = 8.dp),
             ) {
-                items(pending, key = { it.id }) { item ->
-                    PendingRow(
-                        item = item,
-                        onTap = { actionSheetTarget = item },
-                    )
+                items(items, key = { it.rowKey }) { item ->
+                    when (item) {
+                        is PendingItem.DraftItem -> DraftRow(
+                            draft = item.draft,
+                            onTap = { editingDraft = item.draft.roadId },
+                            onDiscard = { discardDraftTarget = item.draft },
+                        )
+                        is PendingItem.SubmissionItem -> SubmissionRow(
+                            submission = item.submission,
+                            onTap = { actionSheetTarget = item.submission },
+                        )
+                    }
                     HorizontalDivider()
                 }
             }
         }
     }
 
-    // Action dialog.
+    // Submission action dialog.
     actionSheetTarget?.let { target ->
         AlertDialog(
             onDismissRequest = { actionSheetTarget = null },
@@ -136,11 +145,16 @@ fun BackroadStatusPendingBulletinsScreen(
                         enabled = target.hasDraftSnapshot,
                         onClick = {
                             actionSheetTarget = null
-                            // Any existing draft would be replaced on takeForEdit's save — warn first.
-                            if (draftStore?.currentDraft != null) draftConflictTarget = target
-                            else performEdit(context, scope, target, queue, draftStore) { roadId ->
-                                editingDraft = roadId
-                            } ?: Unit.let { missingSnapshotMessage = "This submission could no longer be found." }
+                            // Per-road drafts, so the only collision is a same-road
+                            // draft the user is already authoring. Warn before clobbering.
+                            if (draftStore?.draft(forRoadId = target.pathId) != null) {
+                                draftConflictTarget = target
+                            } else {
+                                val ok = performEdit(target, queue, draftStore) { roadId ->
+                                    editingDraft = roadId
+                                }
+                                if (ok == null) missingSnapshotMessage = "This submission could no longer be found."
+                            }
                         },
                     ) { Text("Edit") }
                     if (target.state == SubmissionState.failed) {
@@ -149,7 +163,7 @@ fun BackroadStatusPendingBulletinsScreen(
                             scope.launch { runCatching { queue?.retry(target.id) } }
                         }) { Text("Retry now") }
                     }
-                    TextButton(onClick = { actionSheetTarget = null; discardConfirmTarget = target }) {
+                    TextButton(onClick = { actionSheetTarget = null; discardSubmissionTarget = target }) {
                         Text("Discard", color = MaterialTheme.colorScheme.error)
                     }
                     TextButton(onClick = { actionSheetTarget = null }) { Text("Cancel") }
@@ -158,19 +172,37 @@ fun BackroadStatusPendingBulletinsScreen(
         )
     }
 
-    discardConfirmTarget?.let { target ->
+    discardSubmissionTarget?.let { target ->
         AlertDialog(
-            onDismissRequest = { discardConfirmTarget = null },
+            onDismissRequest = { discardSubmissionTarget = null },
             title = { Text("Discard this bulletin?") },
             text = { Text("Your draft and any attached photos will be deleted.") },
             confirmButton = {
                 TextButton(onClick = {
                     queue?.cancel(target.id)
-                    discardConfirmTarget = null
+                    discardSubmissionTarget = null
                 }) { Text("Discard", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {
-                TextButton(onClick = { discardConfirmTarget = null }) { Text("Cancel") }
+                TextButton(onClick = { discardSubmissionTarget = null }) { Text("Cancel") }
+            },
+        )
+    }
+
+    discardDraftTarget?.let { draft ->
+        AlertDialog(
+            onDismissRequest = { discardDraftTarget = null },
+            title = { Text("Discard this draft?") },
+            text = { Text("Your draft and any attached photos will be deleted.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    draftStore?.discard(id = draft.id)
+                    draftStore?.pruneOrphanPhotos()
+                    discardDraftTarget = null
+                }) { Text("Discard", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { discardDraftTarget = null }) { Text("Cancel") }
             },
         )
     }
@@ -178,18 +210,20 @@ fun BackroadStatusPendingBulletinsScreen(
     draftConflictTarget?.let { target ->
         AlertDialog(
             onDismissRequest = { draftConflictTarget = null },
-            title = { Text("Replace current draft?") },
+            title = { Text("Replace draft for this road?") },
             text = {
-                val name = draftStore?.currentDraft?.roadName
-                val tail = if (!name.isNullOrEmpty()) "for $name" else "on another road"
-                Text("You have an unsaved draft $tail. Editing this bulletin will discard it.")
+                val name = target.roadName ?: "this road"
+                Text("You already have a draft for $name. Editing this bulletin will replace it.")
             },
             confirmButton = {
                 TextButton(onClick = {
                     draftConflictTarget = null
-                    performEdit(context, scope, target, queue, draftStore) { roadId ->
+                    // Explicit consent to clobber — drop the same-road draft first.
+                    draftStore?.draft(forRoadId = target.pathId)?.let { draftStore.discard(id = it.id) }
+                    val ok = performEdit(target, queue, draftStore) { roadId ->
                         editingDraft = roadId
-                    } ?: Unit.let { missingSnapshotMessage = "This submission could no longer be found." }
+                    }
+                    if (ok == null) missingSnapshotMessage = "This submission could no longer be found."
                 }) { Text("Replace draft", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {
@@ -214,12 +248,10 @@ fun BackroadStatusPendingBulletinsScreen(
                 roadId = roadId,
                 mapStyleUrl = mapStyleUrl,
                 onRevert = {
-                    // Host flow: Pending restores the queue entry from the restoration
-                    // payload. The restoration object is held in-memory here; a full
-                    // 1:1 keeps the one SubmissionForEdit it got from takeForEdit so
-                    // Revert can restore the original. For now we leave this as a
-                    // passthrough — the composer's onRevert handler already short-
-                    // circuits the save flow.
+                    // Edit-of-pending-submission revert path. The restoration
+                    // payload is currently held per-call inside `performEdit`
+                    // and dropped on dismissal; wiring it through for Revert
+                    // is tracked separately from the drafts work.
                 },
                 onDismiss = { editingDraft = null },
                 mapBuilder = mapBuilder,
@@ -228,32 +260,74 @@ fun BackroadStatusPendingBulletinsScreen(
     }
 }
 
+/** Union row kind the pending view surfaces. */
+private sealed class PendingItem {
+    abstract val rowKey: String
+    abstract val sortKey: Long
+
+    data class DraftItem(val draft: Draft) : PendingItem() {
+        override val rowKey: String get() = "draft:${draft.id}"
+        override val sortKey: Long get() = draft.updatedAt
+    }
+
+    data class SubmissionItem(val submission: PendingSubmission) : PendingItem() {
+        override val rowKey: String get() = "submission:${submission.id}"
+        override val sortKey: Long get() = submission.createdAt
+    }
+}
+
 @Composable
-private fun PendingRow(item: PendingSubmission, onTap: () -> Unit) {
-    val relative = remember(item.createdAt) {
-        android.text.format.DateUtils.getRelativeTimeSpanString(item.createdAt).toString()
+private fun DraftRow(draft: Draft, onTap: () -> Unit, onDiscard: () -> Unit) {
+    val relative = remember(draft.updatedAt) {
+        android.text.format.DateUtils.getRelativeTimeSpanString(draft.updatedAt).toString()
     }
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 10.dp),
     ) {
-        Text(item.roadName ?: "Unnamed road", style = MaterialTheme.typography.titleSmall)
+        Text(draft.roadName ?: "Unnamed road", style = MaterialTheme.typography.titleSmall)
         Text("Saved $relative", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.size(4.dp))
-        when (item.state) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Filled.Edit, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.size(6.dp))
+            Text("Draft", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Spacer(Modifier.size(4.dp))
+        Row {
+            TextButton(onClick = onTap) { Text("Resume") }
+            TextButton(onClick = onDiscard) { Text("Discard", color = MaterialTheme.colorScheme.error) }
+        }
+    }
+}
+
+@Composable
+private fun SubmissionRow(submission: PendingSubmission, onTap: () -> Unit) {
+    val relative = remember(submission.createdAt) {
+        android.text.format.DateUtils.getRelativeTimeSpanString(submission.createdAt).toString()
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+    ) {
+        Text(submission.roadName ?: "Unnamed road", style = MaterialTheme.typography.titleSmall)
+        Text("Saved $relative", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.size(4.dp))
+        when (submission.state) {
             SubmissionState.queued -> Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Filled.MoveToInbox, contentDescription = null, tint = Color(0xFFEF6C00), modifier = Modifier.size(16.dp))
                 Spacer(Modifier.size(6.dp))
-                val base = if (item.pendingPhotoCount > 0)
-                    "Will submit when online (${item.pendingPhotoCount} photo${if (item.pendingPhotoCount == 1) "" else "s"} pending)"
+                val base = if (submission.pendingPhotoCount > 0)
+                    "Will submit when online (${submission.pendingPhotoCount} photo${if (submission.pendingPhotoCount == 1) "" else "s"} pending)"
                 else "Will submit when online"
                 Text(base, style = MaterialTheme.typography.bodySmall, color = Color(0xFFEF6C00))
             }
             SubmissionState.failed -> Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Filled.ReportProblem, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.size(6.dp))
-                val label = item.lastError ?: "Submission failed."
+                val label = submission.lastError ?: "Submission failed."
                 Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             }
         }
@@ -265,8 +339,6 @@ private fun PendingRow(item: PendingSubmission, onTap: () -> Unit) {
 }
 
 private fun performEdit(
-    context: android.content.Context,
-    scope: kotlinx.coroutines.CoroutineScope,
     target: PendingSubmission,
     queue: SubmissionQueue?,
     draftStore: DraftStore?,

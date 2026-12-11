@@ -53,15 +53,14 @@ final class APIClient {
         for try await line in bytes.lines {
             if line.isEmpty { continue }
             guard let lineData = line.data(using: .utf8) else { continue }
-            let dto: RoadFeatureCollectionDTO
+            let dto: IntegrationPathDTO
             do {
-                dto = try decoder.decode(RoadFeatureCollectionDTO.self, from: lineData)
+                dto = try decoder.decode(IntegrationPathDTO.self, from: lineData)
             } catch {
                 print("[BackroadStatus] NDJSON line decode failed: \(error); preview: \(line.prefix(200))")
                 continue
             }
-            guard let road = Self.decodeRoad(from: dto.features, fallbackId: "") else { continue }
-            await onRoad(road)
+            await onRoad(dto.toRoadDetail())
         }
     }
 
@@ -82,85 +81,48 @@ final class APIClient {
 
     func road(tokenProvider: TokenProvider, issuer: URL, id: String) async throws -> RoadDetail {
         let url = integrationsV1(issuer: issuer).appendingPathComponent("paths").appendingPathComponent(id)
-        let dto: RoadFeatureCollectionDTO = try await get(url: url, tokenProvider: tokenProvider)
-        guard let detail = Self.decodeRoad(from: dto.features, fallbackId: id) else {
-            throw BackroadStatusError.apiError(status: 200, body: "Response did not contain a road geometry")
-        }
-        return detail
+        let dto: IntegrationPathDTO = try await get(url: url, tokenProvider: tokenProvider)
+        return dto.toRoadDetail()
     }
 
-    /// Turns a per-road slice of GeoJSON features (one MultiLineString /
-    /// LineString plus any Point road-features belonging to the same road)
-    /// into a `RoadDetail`. Returns nil if there's no road geometry in the
-    /// slice — callers decide whether that's an error (single-road
-    /// endpoint) or something to skip (bulk endpoint).
-    static func decodeRoad(from features: [RoadFeatureCollectionDTO.FeatureDTO], fallbackId: String) -> RoadDetail? {
-        guard let roadFeature = features.first(where: { $0.geometry.type == "MultiLineString" || $0.geometry.type == "LineString" }) else {
-            return nil
-        }
-
-        let coordinates: [[Double]]
-        let conditions: [RoadConditionPoint]
-        switch roadFeature.geometry.coordinates {
-        case .line(let coords):
-            coordinates = coords
-            conditions = []
-        case .multiLine(let segments):
-            coordinates = Self.flatten(segments: segments)
-            conditions = Self.conditions(from: segments, names: roadFeature.properties.conditions ?? [])
-        case .point:
-            return nil
-        }
-
-        let roadFeatures: [RoadFeatureDetail] = features.compactMap { feature in
-            guard feature.geometry.type == "Point",
-                  case let .point(coord) = feature.geometry.coordinates,
-                  coord.count >= 2,
-                  let fid = feature.properties.id else { return nil }
-            return RoadFeatureDetail(
-                id: fid,
-                type: feature.properties.name ?? "UNKNOWN",
-                displayName: feature.properties.displayName ?? feature.properties.name ?? "Feature",
-                description: feature.properties.description?.isEmpty == true ? nil : feature.properties.description,
-                position: [coord[0], coord[1]]
-            )
-        }
-
-        return RoadDetail(
-            id: roadFeature.properties.id ?? fallbackId,
-            name: roadFeature.properties.name ?? "",
-            coordinates: coordinates,
-            features: roadFeatures,
-            conditions: conditions
-        )
+    func bulletinsForPath(
+        tokenProvider: TokenProvider,
+        issuer: URL,
+        pathId: String,
+        page: Int,
+        pageSize: Int
+    ) async throws -> BulletinPage {
+        var components = URLComponents(
+            url: integrationsV1(issuer: issuer)
+                .appendingPathComponent("paths")
+                .appendingPathComponent(pathId)
+                .appendingPathComponent("bulletins"),
+            resolvingAgainstBaseURL: false
+        )!
+        components.queryItems = [
+            URLQueryItem(name: "page", value: String(page)),
+            URLQueryItem(name: "pageSize", value: String(pageSize)),
+        ]
+        return try await get(url: components.url!, tokenProvider: tokenProvider)
     }
 
-    /// Concatenates MultiLineString segments into a single coord array. Each
-    /// pair of adjacent segments shares a seam point (same coord ends segment
-    /// N and starts segment N+1), so we skip duplicates at seams.
-    private static func flatten(segments: [[[Double]]]) -> [[Double]] {
-        var flat: [[Double]] = []
-        for segment in segments {
-            for coord in segment where flat.last != coord {
-                flat.append(coord)
-            }
-        }
-        return flat
-    }
-
-    /// Pairs each segment's last point with the corresponding condition name
-    /// to reconstruct the server's `pathConditions` list. See the server's
-    /// `Path.getConditionSegments(...)` — the last coord of each segment is
-    /// the condition anchor point for that segment's condition.
-    private static func conditions(from segments: [[[Double]]], names: [String]) -> [RoadConditionPoint] {
-        let count = min(segments.count, names.count)
-        var result: [RoadConditionPoint] = []
-        result.reserveCapacity(count)
-        for i in 0..<count {
-            guard let last = segments[i].last, last.count >= 2 else { continue }
-            result.append(RoadConditionPoint(point: last, condition: names[i]))
-        }
-        return result
+    func bulletinsFeed(
+        tokenProvider: TokenProvider,
+        issuer: URL,
+        page: Int,
+        pageSize: Int
+    ) async throws -> BulletinPage {
+        var components = URLComponents(
+            url: integrationsV1(issuer: issuer)
+                .appendingPathComponent("bulletins")
+                .appendingPathComponent("feed"),
+            resolvingAgainstBaseURL: false
+        )!
+        components.queryItems = [
+            URLQueryItem(name: "page", value: String(page)),
+            URLQueryItem(name: "pageSize", value: String(pageSize)),
+        ]
+        return try await get(url: components.url!, tokenProvider: tokenProvider)
     }
 
     func uploadDraftPhoto(tokenProvider: TokenProvider, issuer: URL, data: Data, fileName: String) async throws -> DraftPhoto {
@@ -230,56 +192,109 @@ final class APIClient {
         req.setValue("application/json", forHTTPHeaderField: "Accept")
     }
 
-    // MARK: GeoJSON FeatureCollection decoding for /paths/{id}
+    // MARK: Public /api/integrations/v1/paths wire DTOs
 
-    struct RoadFeatureCollectionDTO: Decodable {
-        let features: [FeatureDTO]
-
-        struct FeatureDTO: Decodable {
-            let geometry: GeometryDTO
-            let properties: PropertiesDTO
-        }
+    struct IntegrationPathDTO: Decodable {
+        let id: String
+        let name: String
+        let aliases: [String]?
+        let location: String?
+        let region: String?
+        let description: String?
+        let lengthMeters: Double?
+        let lastConditionUpdate: Int64?
+        let owner: String?
+        let notices: [NoticeDTO]?
+        let geometry: GeometryDTO
+        let features: [FeatureDTO]?
 
         struct GeometryDTO: Decodable {
             let type: String
-            let coordinates: CoordsDTO
+            let segments: [SegmentDTO]
         }
 
-        struct PropertiesDTO: Decodable {
+        struct SegmentDTO: Decodable {
+            let condition: String
+            let startMeters: Double
+            let endMeters: Double
+            let lastUpdatedAt: Int64
+            /// Ordered `[lon, lat]` coords for this segment.
+            let coordinates: [[Double]]
+        }
+
+        struct NoticeDTO: Decodable {
+            let title: String
+            let message: String
+            let type: String
+            let category: String
+        }
+
+        struct FeatureDTO: Decodable {
             let id: String?
-            let name: String?
-            let displayName: String?
+            let type: String
+            let displayName: String
             let description: String?
-            /// For MultiLineString road geometries, the server emits one
-            /// condition name per sub-line (same order as the segments).
-            let conditions: [String]?
-            /// On Point road-features in the bulk response, identifies the
-            /// road the feature belongs to. Nil on road geometry features
-            /// (their own `id` is the road id) and on the single-road
-            /// endpoint (there's only one road in that response).
-            let pathId: String?
+            let lastUpdatedAt: Int64?
+            /// `[lon, lat]`.
+            let position: [Double]
         }
 
-        enum CoordsDTO: Decodable {
-            case point([Double])
-            case line([[Double]])
-            case multiLine([[[Double]]])
+        func toRoadDetail() -> RoadDetail {
+            let segments = geometry.segments
+            let coordinates = Self.flatten(segments: segments)
+            let conditionPoints: [RoadConditionPoint] = segments.compactMap { seg in
+                guard let last = seg.coordinates.last, last.count >= 2 else { return nil }
+                return RoadConditionPoint(point: last, condition: seg.condition)
+            }
+            let conditionSegments = segments.map {
+                RoadConditionSegment(
+                    condition: $0.condition,
+                    startMeters: $0.startMeters,
+                    endMeters: $0.endMeters,
+                    lastUpdatedAtMillis: $0.lastUpdatedAt
+                )
+            }
+            let roadFeatures: [RoadFeatureDetail] = (features ?? []).compactMap { f in
+                guard let fid = f.id else { return nil }
+                return RoadFeatureDetail(
+                    id: fid,
+                    type: f.type,
+                    displayName: f.displayName,
+                    description: (f.description?.isEmpty == true) ? nil : f.description,
+                    position: f.position
+                )
+            }
+            let roadNotices = (notices ?? []).map {
+                RoadNotice(title: $0.title, message: $0.message, type: $0.type, category: $0.category)
+            }
+            return RoadDetail(
+                id: id,
+                name: name,
+                coordinates: coordinates,
+                features: roadFeatures,
+                conditions: conditionPoints,
+                aliases: aliases ?? [],
+                location: location,
+                region: region,
+                owner: owner,
+                roadDescription: description,
+                lengthMeters: lengthMeters ?? 0,
+                lastConditionUpdateMillis: lastConditionUpdate ?? 0,
+                notices: roadNotices,
+                conditionSegments: conditionSegments
+            )
+        }
 
-            init(from decoder: Decoder) throws {
-                let container = try decoder.singleValueContainer()
-                if let multi = try? container.decode([[[Double]]].self) {
-                    self = .multiLine(multi)
-                } else if let line = try? container.decode([[Double]].self) {
-                    self = .line(line)
-                } else if let point = try? container.decode([Double].self) {
-                    self = .point(point)
-                } else {
-                    throw DecodingError.dataCorruptedError(
-                        in: container,
-                        debugDescription: "Unknown GeoJSON coordinates shape"
-                    )
+        /// Concatenates per-segment coord arrays, skipping shared seam points
+        /// where one segment's last coord equals the next segment's first.
+        private static func flatten(segments: [SegmentDTO]) -> [[Double]] {
+            var flat: [[Double]] = []
+            for segment in segments {
+                for coord in segment.coordinates where flat.last != coord {
+                    flat.append(coord)
                 }
             }
+            return flat
         }
     }
 

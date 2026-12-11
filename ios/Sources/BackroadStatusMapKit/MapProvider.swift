@@ -73,6 +73,20 @@ public protocol MapProvider: AnyObject {
     /// its native filter representation.
     func addFilterCondition(layer: String, filter: [Any]) throws
 
+    /// Captures the layer's current filter so a subsequent
+    /// ``restoreLayerFilterSnapshot(layer:)`` can undo any filter mutations
+    /// made in between. Used by the composer's focused-road overlay on the
+    /// main app map: it excludes the focused path from the tile-rendered
+    /// condition layers, and needs to be able to un-exclude it when the
+    /// detail view dismisses. Snapshots are per-provider and keyed by
+    /// `layer`; a second snapshot on the same layer replaces the first.
+    func snapshotLayerFilter(layer: String) throws
+
+    /// Restores the filter captured by ``snapshotLayerFilter(layer:)`` and
+    /// forgets the snapshot. No-op (and no throw) when there's no snapshot
+    /// for `layer`.
+    func restoreLayerFilterSnapshot(layer: String) throws
+
     // MARK: - Viewport
 
     var zoom: Double { get }

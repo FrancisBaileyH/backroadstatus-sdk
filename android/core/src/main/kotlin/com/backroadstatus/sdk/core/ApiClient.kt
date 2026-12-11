@@ -4,15 +4,8 @@ import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
@@ -82,10 +75,13 @@ internal class ApiClient(
             while (true) {
                 val line = source.readUtf8Line() ?: break
                 if (line.isBlank()) continue
-                val root = json.parseToJsonElement(line).jsonObject
-                val features = root["features"]?.jsonArray ?: continue
-                val road = decodeRoad(features, fallbackId = "") ?: continue
-                onRoad(road)
+                val dto = try {
+                    json.decodeFromString(IntegrationPathDTO.serializer(), line)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Skipping malformed NDJSON line: ${t.message}")
+                    continue
+                }
+                onRoad(dto.toRoadDetail())
             }
         }
     }
@@ -116,10 +112,25 @@ internal class ApiClient(
             Request.Builder().url(url).get().applyCommonHeaders(token).build()
         }
         if (!http.isSuccessful) throw BackroadStatusError.ApiError(http.code, bodyString)
-        val root = json.parseToJsonElement(bodyString).jsonObject
-        val features = root["features"]?.jsonArray ?: JsonArray(emptyList())
-        return decodeRoad(features, fallbackId = id)
-            ?: throw BackroadStatusError.ApiError(200, "Response did not contain a road geometry")
+        return try {
+            json.decodeFromString(IntegrationPathDTO.serializer(), bodyString).toRoadDetail()
+        } catch (t: Throwable) {
+            throw BackroadStatusError.ApiError(
+                http.code,
+                "Decode failed: ${t.message}. Body preview: ${bodyString.take(500)}",
+            )
+        }
+    }
+
+    suspend fun bulletinsForPath(
+        tokenProvider: TokenProvider,
+        issuer: String,
+        pathId: String,
+        page: Int,
+        pageSize: Int,
+    ): BulletinPage {
+        val url = "${integrationsV1(issuer)}/paths/$pathId/bulletins?page=$page&pageSize=$pageSize"
+        return getDecoded(url, tokenProvider)
     }
 
     suspend fun uploadDraftPhoto(
@@ -319,114 +330,111 @@ internal class ApiClient(
         return out
     }
 
-    // MARK: GeoJSON FeatureCollection decoding
+}
 
-    /**
-     * Turns a FeatureCollection's feature list (one MultiLineString /
-     * LineString plus any Point road-features belonging to the same road)
-     * into a [RoadDetail]. Returns null if there's no road geometry in the
-     * features — callers decide whether that's an error (single-road
-     * endpoint) or something to skip (streaming endpoint).
-     */
-    internal fun decodeRoad(features: JsonArray, fallbackId: String): RoadDetail? {
-        val roadFeature = features.firstOrNull { el ->
-            val t = el.jsonObject["geometry"]?.jsonObject?.get("type")?.jsonPrimitive?.contentOrNull
-            t == "MultiLineString" || t == "LineString"
-        }?.jsonObject ?: return null
+// MARK: Public /api/integrations/v1/paths wire DTOs
 
-        val roadGeometry = roadFeature["geometry"]?.jsonObject ?: return null
-        val roadProperties = roadFeature["properties"]?.jsonObject ?: JsonObject(emptyMap())
-        val roadType = roadGeometry["type"]?.jsonPrimitive?.contentOrNull
-
-        val coordinates: List<List<Double>>
-        val conditions: List<RoadConditionPoint>
-        when (roadType) {
-            "LineString" -> {
-                coordinates = parseLineCoords(roadGeometry["coordinates"])
-                conditions = emptyList()
+@Serializable
+internal data class IntegrationPathDTO(
+    val id: String,
+    val name: String,
+    val aliases: List<String> = emptyList(),
+    val location: String? = null,
+    val region: String? = null,
+    val description: String? = null,
+    val lengthMeters: Double = 0.0,
+    val lastConditionUpdate: Long = 0,
+    val owner: String? = null,
+    val notices: List<NoticeDTO> = emptyList(),
+    val geometry: GeometryDTO,
+    val features: List<FeatureDTO> = emptyList(),
+) {
+    fun toRoadDetail(): RoadDetail {
+        val coordinates = flattenCoords(geometry.segments)
+        val conditionPoints = geometry.segments.mapNotNull { seg ->
+            seg.coordinates.lastOrNull()?.takeIf { it.size >= 2 }?.let {
+                RoadConditionPoint(point = it, condition = seg.condition)
             }
-            "MultiLineString" -> {
-                val segments = parseMultiLineCoords(roadGeometry["coordinates"])
-                coordinates = flatten(segments)
-                val names = roadProperties["conditions"]?.jsonArray
-                    ?.mapNotNull { it.jsonPrimitive.contentOrNull }
-                    ?: emptyList()
-                conditions = conditions(segments, names)
-            }
-            else -> return null
         }
-
-        val roadFeatures: List<RoadFeatureDetail> = features.mapNotNull { el ->
-            val f = el.jsonObject
-            val g = f["geometry"]?.jsonObject ?: return@mapNotNull null
-            if (g["type"]?.jsonPrimitive?.contentOrNull != "Point") return@mapNotNull null
-            val coord = parsePointCoord(g["coordinates"]) ?: return@mapNotNull null
-            if (coord.size < 2) return@mapNotNull null
-            val props = f["properties"]?.jsonObject ?: JsonObject(emptyMap())
-            val fid = props["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-            val name = props["name"]?.jsonPrimitive?.contentOrNull
-            val displayName = props["displayName"]?.jsonPrimitive?.contentOrNull ?: name ?: "Feature"
-            val desc = props["description"]?.jsonPrimitive?.contentOrNull?.ifEmpty { null }
-            RoadFeatureDetail(
-                id = fid,
-                type = name ?: "UNKNOWN",
-                displayName = displayName,
-                description = desc,
-                position = listOf(coord[0], coord[1]),
+        val conditionSegments = geometry.segments.map {
+            RoadConditionSegment(
+                condition = it.condition,
+                startMeters = it.startMeters,
+                endMeters = it.endMeters,
+                lastUpdatedAtMillis = it.lastUpdatedAt,
             )
         }
-
         return RoadDetail(
-            id = roadProperties["id"]?.jsonPrimitive?.contentOrNull ?: fallbackId,
-            name = roadProperties["name"]?.jsonPrimitive?.contentOrNull ?: "",
+            id = id,
+            name = name,
             coordinates = coordinates,
-            features = roadFeatures,
-            conditions = conditions,
+            features = features.mapNotNull {
+                val fid = it.id ?: return@mapNotNull null
+                RoadFeatureDetail(
+                    id = fid,
+                    type = it.type,
+                    displayName = it.displayName,
+                    description = it.description?.ifEmpty { null },
+                    position = it.position,
+                )
+            },
+            conditions = conditionPoints,
+            aliases = aliases,
+            location = location,
+            region = region,
+            owner = owner,
+            roadDescription = description,
+            lengthMeters = lengthMeters,
+            lastConditionUpdateMillis = lastConditionUpdate,
+            notices = notices.map {
+                RoadNotice(title = it.title, message = it.message, type = it.type, category = it.category)
+            },
+            conditionSegments = conditionSegments,
         )
     }
 
-    private fun parsePointCoord(el: JsonElement?): List<Double>? {
-        val arr = el?.jsonArray ?: return null
-        return arr.map { it.jsonPrimitive.content.toDouble() }
-    }
-
-    private fun parseLineCoords(el: JsonElement?): List<List<Double>> {
-        val arr = el?.jsonArray ?: return emptyList()
-        return arr.map { pt -> pt.jsonArray.map { it.jsonPrimitive.content.toDouble() } }
-    }
-
-    private fun parseMultiLineCoords(el: JsonElement?): List<List<List<Double>>> {
-        val arr = el?.jsonArray ?: return emptyList()
-        return arr.map { line ->
-            line.jsonArray.map { pt ->
-                pt.jsonArray.map { it.jsonPrimitive.content.toDouble() }
-            }
-        }
-    }
-
-    /** Concatenates MultiLineString segments, skipping shared seam points. */
-    private fun flatten(segments: List<List<List<Double>>>): List<List<Double>> {
+    private fun flattenCoords(segments: List<SegmentDTO>): List<List<Double>> {
         val flat = ArrayList<List<Double>>()
         for (segment in segments) {
-            for (coord in segment) {
+            for (coord in segment.coordinates) {
                 if (flat.lastOrNull() != coord) flat.add(coord)
             }
         }
         return flat
     }
-
-    /** Pairs each segment's last point with the corresponding condition name. */
-    private fun conditions(
-        segments: List<List<List<Double>>>,
-        names: List<String>,
-    ): List<RoadConditionPoint> {
-        val count = minOf(segments.size, names.size)
-        val result = ArrayList<RoadConditionPoint>(count)
-        for (i in 0 until count) {
-            val last = segments[i].lastOrNull() ?: continue
-            if (last.size < 2) continue
-            result.add(RoadConditionPoint(point = last, condition = names[i]))
-        }
-        return result
-    }
 }
+
+@Serializable
+internal data class GeometryDTO(
+    val type: String = "MultiLineString",
+    val segments: List<SegmentDTO> = emptyList(),
+)
+
+@Serializable
+internal data class SegmentDTO(
+    val condition: String,
+    val startMeters: Double,
+    val endMeters: Double,
+    val lastUpdatedAt: Long,
+    /** Ordered `[lon, lat]` coords for this segment. */
+    val coordinates: List<List<Double>>,
+)
+
+@Serializable
+internal data class NoticeDTO(
+    val title: String,
+    val message: String,
+    val type: String,
+    val category: String,
+)
+
+@Serializable
+internal data class FeatureDTO(
+    val id: String? = null,
+    val type: String,
+    val displayName: String,
+    val description: String? = null,
+    val lastUpdatedAt: Long? = null,
+    /** `[lon, lat]`. */
+    val position: List<Double>,
+)

@@ -44,9 +44,24 @@ public final class ComposerMapDriver: ObservableObject {
     /// `MapProvider` is drivable. Registers the style-load handler,
     /// installs overlay layers if the style is already ready, and
     /// replays any state that was pushed in before attach.
+    ///
+    /// Safe to call repeatedly on the same provider with a new `pathId`
+    /// — used by the main app map to swap the focused road when the user
+    /// taps a different road without dismissing the detail sheet first.
+    /// On a path switch, the previous path is re-included (its tile
+    /// rendering restored) before the new one is excluded.
     public func attach(provider: MapProvider, pathId: String) {
+        let switchingPath = (self.provider === provider) && !self.pathId.isEmpty && self.pathId != pathId
+        if switchingPath, let existing = self.provider {
+            ComposerMapLayers.includeFocusedPath(provider: existing)
+        }
+
         self.provider = provider
         self.pathId = pathId
+        // Switching paths needs a fresh fit on the next coord push.
+        if switchingPath {
+            lastFittedCoordCount = 0
+        }
 
         provider.onStyleLoaded = { [weak self] in
             self?.installLayersAndReplay()
@@ -55,6 +70,30 @@ public final class ComposerMapDriver: ObservableObject {
         if provider.isStyleReady {
             installLayersAndReplay()
         }
+    }
+
+    /// Clears the focused-road overlay, wipes distance markers, and
+    /// restores the tile-rendered version of the focused road. Call this
+    /// when the detail view dismisses and the main map should resume its
+    /// normal rendering.
+    public func detach() {
+        guard let provider else { return }
+        ComposerMapLayers.updateGeometryOverlay(provider: provider, coords: [], conditions: [])
+        ComposerMapLayers.updateDistanceMarkers(provider: provider, coords: [])
+        ComposerMapLayers.includeFocusedPath(provider: provider)
+        // Slider / feature markers belong to the composer form; the
+        // detail view doesn't use them, so there's nothing to clean up
+        // on this path. Reset anyway to keep detach idempotent.
+        for id in installedAnnotationIds {
+            provider.removeAnnotation(id: id)
+        }
+        installedAnnotationIds.removeAll()
+        annotationSignatures.removeAll()
+
+        pathId = ""
+        lastKnownCoords = []
+        lastKnownConditions = []
+        lastFittedCoordCount = 0
     }
 
     private func installLayersAndReplay() {

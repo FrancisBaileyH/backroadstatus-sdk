@@ -20,15 +20,27 @@ public final class MapLibreMapProvider: NSObject, MapProvider, MLNMapViewDelegat
     private var styleLoaded = false
     private var annotations: [String: ImageAnnotation] = [:]
     private var tapRecognizer: UITapGestureRecognizer?
+    /// Filter snapshots taken via ``snapshotLayerFilter``. Stored as
+    /// optional so a layer with no pre-existing predicate round-trips
+    /// correctly through restore.
+    private var filterSnapshots: [String: NSPredicate?] = [:]
 
     public var onStyleLoaded: (() -> Void)?
     public var onTap: ((Coordinate) -> Void)?
 
-    public init(mapView: MLNMapView) {
+    /// `installsOwnTapRecognizer` controls whether the provider adds its
+    /// own `UITapGestureRecognizer` (which drives ``onTap``). Composer
+    /// sheets rely on it (nothing else is listening). Host apps that
+    /// already handle map taps — e.g. the main map in `BackroadStatus` —
+    /// should pass `false` so the provider's recognizer doesn't compete
+    /// with the host's and swallow taps intermittently.
+    public init(mapView: MLNMapView, installsOwnTapRecognizer: Bool = true) {
         self.mapView = mapView
         super.init()
         mapView.delegate = self
-        installTapRecognizer(on: mapView)
+        if installsOwnTapRecognizer {
+            installTapRecognizer(on: mapView)
+        }
     }
 
     // MARK: - Style lifecycle
@@ -172,6 +184,23 @@ public final class MapLibreMapProvider: NSObject, MapProvider, MLNMapViewDelegat
         } else {
             mlnLayer.predicate = additional
         }
+    }
+
+    public func snapshotLayerFilter(layer: String) throws {
+        guard let style = mapView?.style else { throw ProviderError.styleNotReady }
+        guard let mlnLayer = style.layer(withIdentifier: layer) as? MLNVectorStyleLayer else {
+            throw ProviderError.layerMissing(layer)
+        }
+        filterSnapshots[layer] = mlnLayer.predicate
+    }
+
+    public func restoreLayerFilterSnapshot(layer: String) throws {
+        guard let style = mapView?.style else { throw ProviderError.styleNotReady }
+        guard let entry = filterSnapshots.removeValue(forKey: layer) else { return }
+        guard let mlnLayer = style.layer(withIdentifier: layer) as? MLNVectorStyleLayer else {
+            throw ProviderError.layerMissing(layer)
+        }
+        mlnLayer.predicate = entry
     }
 
     /// Converts a style-spec property value into an `NSExpression`. JSON

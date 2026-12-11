@@ -22,6 +22,11 @@ public final class MapboxMapProvider: NSObject, MapProvider {
     private var styleLoaded = false
     private var styleLoadToken: AnyCancelable?
     private var tapRecognizer: UITapGestureRecognizer?
+    /// Filter JSON snapshots keyed by layer id; used by
+    /// ``snapshotLayerFilter`` / ``restoreLayerFilterSnapshot`` so the main
+    /// map can un-exclude a focused road after the detail view dismisses.
+    /// Stored as `Any?` because a layer with no filter round-trips as nil.
+    private var filterSnapshots: [String: Any?] = [:]
 
     /// Annotation manager is lazily created on first `addAnnotation` so
     /// styles that don't use annotations don't incur the manager cost.
@@ -129,6 +134,28 @@ public final class MapboxMapProvider: NSObject, MapProvider {
             try mapboxMap.setLayerProperty(for: layer, property: "filter", value: combined)
         } else {
             try mapboxMap.setLayerProperty(for: layer, property: "filter", value: sanitized)
+        }
+    }
+
+    public func snapshotLayerFilter(layer: String) throws {
+        guard let mapboxMap else { throw ProviderError.styleNotReady }
+        guard mapboxMap.layerExists(withId: layer) else { throw ProviderError.layerMissing(layer) }
+        let value = mapboxMap.layerProperty(for: layer, property: "filter").value
+        // Mapbox returns an empty NSNull when there's no filter; normalize
+        // to nil so restore wipes the property rather than setting it to
+        // the literal `NSNull()`.
+        filterSnapshots[layer] = (value is NSNull) ? Optional<Any>.none : value
+    }
+
+    public func restoreLayerFilterSnapshot(layer: String) throws {
+        guard let mapboxMap else { throw ProviderError.styleNotReady }
+        guard let entry = filterSnapshots.removeValue(forKey: layer) else { return }
+        guard mapboxMap.layerExists(withId: layer) else { throw ProviderError.layerMissing(layer) }
+        if let value = entry {
+            try mapboxMap.setLayerProperty(for: layer, property: "filter", value: value)
+        } else {
+            // Setting an empty array clears the filter in Mapbox's JSON API.
+            try mapboxMap.setLayerProperty(for: layer, property: "filter", value: [] as [Any])
         }
     }
 
