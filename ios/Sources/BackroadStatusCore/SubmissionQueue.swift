@@ -125,6 +125,7 @@ public final class SubmissionQueue: ObservableObject {
         roadName: String? = nil,
         draftSnapshot: Data? = nil
     ) async throws -> SubmissionOutcome {
+        BackroadStatusLog.queue.notice("submit() pathId=\(input.pathId, privacy: .public) clientSubmissionId=\(input.clientSubmissionId, privacy: .public) photos=\(photos.count, privacy: .public) online=\(self.isNetworkAvailable, privacy: .public)")
         // Collapse any prior attempts for this same bulletin. The composer
         // keeps `clientSubmissionId` stable across submit taps, so a user
         // tapping Submit after a parked `.failed` entry (e.g. offline token
@@ -132,6 +133,7 @@ public final class SubmissionQueue: ObservableObject {
         // tap. The server already dedupes on `clientSubmissionId`; mirror
         // that on-device so the tray carries at most one row per bulletin.
         for item in pending where item.clientSubmissionId == input.clientSubmissionId {
+            BackroadStatusLog.queue.notice("submit() superseding prior entry \(item.id, privacy: .public) with same clientSubmissionId")
             removeFromDisk(id: item.id)
         }
         reloadPending()
@@ -162,13 +164,30 @@ public final class SubmissionQueue: ObservableObject {
     /// parked until the user acts on them. Called on connectivity restoration
     /// and when the host app explicitly asks for a resume.
     public func retryAll() async {
-        guard !isRetryingAll else { return }
+        guard !isRetryingAll else {
+            BackroadStatusLog.queue.notice("retryAll() skipped — sweep already in progress")
+            return
+        }
         isRetryingAll = true
         defer { isRetryingAll = false }
         let snapshot = pending.filter { $0.state == .queued }
+        BackroadStatusLog.queue.notice("retryAll() sweeping \(snapshot.count, privacy: .public) queued submission(s)")
         for item in snapshot {
-            guard let entry = loadEntry(id: item.id) else { continue }
-            _ = try? await attempt(entry, memoryPhotos: [:])
+            guard let entry = loadEntry(id: item.id) else {
+                BackroadStatusLog.queue.error("retryAll() couldn't load entry \(item.id, privacy: .public) off disk — skipping")
+                continue
+            }
+            do {
+                let outcome = try await attempt(entry, memoryPhotos: [:])
+                switch outcome {
+                case .completed(let bulletin):
+                    BackroadStatusLog.queue.notice("retryAll() completed \(entry.id, privacy: .public) → bulletin \(bulletin.id, privacy: .public)")
+                case .queued:
+                    BackroadStatusLog.queue.notice("retryAll() re-queued \(entry.id, privacy: .public) — will retry later")
+                }
+            } catch {
+                BackroadStatusLog.queue.error("retryAll() non-retryable for \(entry.id, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            }
         }
     }
 
@@ -259,6 +278,8 @@ public final class SubmissionQueue: ObservableObject {
     /// throws so the composer's submit-error card renders.
     private func attempt(_ entry: StoredSubmission, memoryPhotos: [UUID: Data]) async throws -> SubmissionOutcome {
         var updated = entry
+        let unreferencedCount = updated.queuedPhotos.filter { $0.reference == nil }.count
+        BackroadStatusLog.queue.notice("attempt() entry=\(entry.id, privacy: .public) clientSubmissionId=\(entry.input.clientSubmissionId, privacy: .public) pathId=\(entry.input.pathId, privacy: .public) photos=\(updated.queuedPhotos.count, privacy: .public) pendingUploads=\(unreferencedCount, privacy: .public)")
 
         // Stage 1: upload every photo that doesn't have a reference yet.
         for i in updated.queuedPhotos.indices where updated.queuedPhotos[i].reference == nil {
@@ -279,6 +300,7 @@ public final class SubmissionQueue: ObservableObject {
             do {
                 let photo = try await BackroadStatus.shared.uploadDraftPhoto(bytes)
                 updated.queuedPhotos[i].reference = photo.reference
+                BackroadStatusLog.queue.notice("attempt() photo \(photoId, privacy: .public) uploaded (\(bytes.count, privacy: .public) bytes) → reference \(photo.reference, privacy: .public)")
             } catch {
                 let retryable = Self.isRetryable(error)
                 BackroadStatusLog.queue.error("Submission \(entry.id, privacy: .public) photo \(photoId, privacy: .public) upload \(retryable ? "retryable" : "non-retryable", privacy: .public): \(error.localizedDescription, privacy: .public)")
@@ -301,8 +323,10 @@ public final class SubmissionQueue: ObservableObject {
             PhotoInput(reference: $0.reference ?? "", caption: $0.caption)
         }
 
+        BackroadStatusLog.queue.notice("attempt() entry=\(entry.id, privacy: .public) calling createBulletin photos=\(updated.input.photos.count, privacy: .public) ratings=\(updated.input.conditionRatings.count, privacy: .public) featureUpdates=\(updated.input.featureUpdates.count, privacy: .public)")
         do {
             let bulletin = try await BackroadStatus.shared.createBulletin(updated.input)
+            BackroadStatusLog.queue.notice("attempt() entry=\(entry.id, privacy: .public) createBulletin OK → bulletin \(bulletin.id, privacy: .public)")
             removeFromDisk(id: entry.id)
             reloadPending()
             return .completed(bulletin)

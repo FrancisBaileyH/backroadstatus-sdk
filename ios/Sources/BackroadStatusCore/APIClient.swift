@@ -77,6 +77,7 @@ final class APIClient {
 
     func createBulletin(tokenProvider: TokenProvider, issuer: URL, input: CreateBulletinInput) async throws -> Bulletin {
         let url = integrationsV1(issuer: issuer).appendingPathComponent("bulletins")
+        BackroadStatusLog.api.notice("createBulletin POST \(url.absoluteString, privacy: .public) clientSubmissionId=\(input.clientSubmissionId, privacy: .public) pathId=\(input.pathId, privacy: .public)")
         return try await post(url: url, tokenProvider: tokenProvider, body: input)
     }
 
@@ -309,6 +310,7 @@ final class APIClient {
             BackroadStatusLog.api.error("\(http.statusCode, privacy: .public) \(http.url?.absoluteString ?? "?", privacy: .public) — body: \(body.prefix(1000), privacy: .public)")
             throw BackroadStatusError.apiError(status: http.statusCode, body: body)
         }
+        BackroadStatusLog.api.notice("\(http.statusCode, privacy: .public) \(http.url?.absoluteString ?? "?", privacy: .public) — \(data.count, privacy: .public) bytes")
         do {
             return try decoder.decode(T.self, from: data)
         } catch {
