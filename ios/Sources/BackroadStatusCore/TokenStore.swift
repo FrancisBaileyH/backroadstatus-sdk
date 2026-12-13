@@ -24,7 +24,7 @@ enum TokenStore {
             // the next launch would load the previous (retired) token, and
             // the server would revoke the authorization as a reuse attempt.
             // Log loudly so any future regression is visible.
-            print("[BackroadStatus TokenStore] ERROR: failed to archive OIDAuthState — token rotation will not persist: \(error)")
+            BackroadStatusLog.tokens.error("Failed to archive OIDAuthState — token rotation will not persist: \(error.localizedDescription, privacy: .public)")
             return
         }
 
@@ -46,7 +46,7 @@ enum TokenStore {
         ]
         let status = SecItemAdd(addQuery as CFDictionary, nil)
         if status != errSecSuccess {
-            print("[BackroadStatus TokenStore] ERROR: failed to write OIDAuthState to Keychain (OSStatus \(status)) — token rotation will not persist.")
+            BackroadStatusLog.tokens.error("Failed to write OIDAuthState to Keychain (OSStatus \(status, privacy: .public)) — token rotation will not persist.")
         }
     }
 
@@ -62,7 +62,7 @@ enum TokenStore {
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         guard status == errSecSuccess else {
             if status != errSecItemNotFound {
-                print("[BackroadStatus TokenStore] WARNING: Keychain read failed (OSStatus \(status)).")
+                BackroadStatusLog.tokens.notice("Keychain read failed (OSStatus \(status, privacy: .public)).")
             }
             return nil
         }
@@ -70,7 +70,7 @@ enum TokenStore {
         do {
             return try NSKeyedUnarchiver.unarchivedObject(ofClass: OIDAuthState.self, from: data)
         } catch {
-            print("[BackroadStatus TokenStore] WARNING: failed to unarchive OIDAuthState: \(error)")
+            BackroadStatusLog.tokens.notice("Failed to unarchive OIDAuthState: \(error.localizedDescription, privacy: .public)")
             return nil
         }
     }

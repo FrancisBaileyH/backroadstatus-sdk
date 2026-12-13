@@ -260,6 +260,12 @@ public final class MapLibreMapProvider: NSObject, MapProvider, MLNMapViewDelegat
     /// Swift names (`line-dasharray` → `lineDashPattern`, etc.) and
     /// which spec values are literal arrays vs expression arrays.
     private func apply(property: String, value: Any, to layer: MLNVectorStyleLayer) throws {
+        // Visibility is a universal MLNStyleLayer property; handle before
+        // dispatching to the layer-type-specific switches.
+        if property == "visibility" {
+            if let s = value as? String { layer.isVisible = (s == "visible") }
+            return
+        }
         if let line = layer as? MLNLineStyleLayer {
             switch property {
             case "line-color":      line.lineColor = Self.expression(from: value)
@@ -304,6 +310,8 @@ public final class MapLibreMapProvider: NSObject, MapProvider, MLNMapViewDelegat
             case "symbol-placement":     symbol.symbolPlacement = Self.expression(from: value)
             case "icon-allow-overlap":   symbol.iconAllowsOverlap = Self.expression(from: value)
             case "icon-ignore-placement": symbol.iconIgnoresPlacement = Self.expression(from: value)
+            case "icon-image":           symbol.iconImageName = Self.expression(from: value)
+            case "icon-size":            symbol.iconScale = Self.expression(from: value)
             default: throw ProviderError.unsupportedProperty(property)
             }
             return

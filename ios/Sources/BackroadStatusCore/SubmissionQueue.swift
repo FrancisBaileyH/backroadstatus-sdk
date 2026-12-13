@@ -233,7 +233,7 @@ public final class SubmissionQueue: ObservableObject {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         guard let entry = try? decoder.decode(StoredSubmission.self, from: edit.restorationPayload) else {
-            print("[BackroadStatus] restore(): couldn't decode restoration payload for \(edit.id); skipping")
+            BackroadStatusLog.queue.error("restore(): couldn't decode restoration payload for \(edit.id, privacy: .public); skipping")
             return
         }
         for photo in entry.queuedPhotos {
@@ -268,7 +268,7 @@ public final class SubmissionQueue: ObservableObject {
                 // wiped Application Support, …). No path forward for this
                 // entry — park it as failed so the user can see it and
                 // discard rather than looping on a bytes-missing error.
-                print("[BackroadStatus] Submission \(entry.id) photo \(photoId) bytes missing — marking failed")
+                BackroadStatusLog.queue.error("Submission \(entry.id, privacy: .public) photo \(photoId, privacy: .public) bytes missing — marking failed")
                 updated.state = .failed
                 updated.lastError = "Draft photo bytes missing on disk."
                 saveToDisk(updated)
@@ -280,7 +280,7 @@ public final class SubmissionQueue: ObservableObject {
                 updated.queuedPhotos[i].reference = photo.reference
             } catch {
                 let retryable = Self.isRetryable(error)
-                print("[BackroadStatus] Submission \(entry.id) photo \(photoId) upload \(retryable ? "retryable" : "non-retryable"): \(error.localizedDescription)")
+                BackroadStatusLog.queue.error("Submission \(entry.id, privacy: .public) photo \(photoId, privacy: .public) upload \(retryable ? "retryable" : "non-retryable", privacy: .public): \(error.localizedDescription, privacy: .public)")
                 updated.state = retryable ? .queued : .failed
                 updated.lastError = friendlySubmitError(error)
                 persistUnreferencedPhotos(entry: updated, memoryPhotos: memoryPhotos)
@@ -307,7 +307,7 @@ public final class SubmissionQueue: ObservableObject {
             return .completed(bulletin)
         } catch {
             let retryable = Self.isRetryable(error)
-            print("[BackroadStatus] Submission \(entry.id) createBulletin \(retryable ? "retryable" : "non-retryable"): \(error.localizedDescription)")
+            BackroadStatusLog.queue.error("Submission \(entry.id, privacy: .public) createBulletin \(retryable ? "retryable" : "non-retryable", privacy: .public): \(error.localizedDescription, privacy: .public)")
             updated.state = retryable ? .queued : .failed
             updated.lastError = friendlySubmitError(error)
             // Photos are all referenced at this point — no bytes to keep
@@ -411,7 +411,7 @@ public final class SubmissionQueue: ObservableObject {
             let data = try encoder.encode(entry)
             try data.write(to: fileURL(for: entry.id), options: [.atomic])
         } catch {
-            print("[BackroadStatus] Failed to persist submission \(entry.id): \(error)")
+            BackroadStatusLog.queue.error("Failed to persist submission \(entry.id, privacy: .public): \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -484,7 +484,7 @@ public final class SubmissionQueue: ObservableObject {
                 let becameOnline = online && !self.isNetworkAvailable
                 self.isNetworkAvailable = online
                 if becameOnline, !self.pending.isEmpty {
-                    print("[BackroadStatus] Connectivity restored — retrying \(self.pending.count) pending submission(s)")
+                    BackroadStatusLog.queue.notice("Connectivity restored — retrying \(self.pending.count, privacy: .public) pending submission(s)")
                     await self.retryAll()
                 }
             }

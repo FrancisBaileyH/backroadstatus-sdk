@@ -141,10 +141,15 @@ struct Draft: Codable {
 /// `@Published drafts` exposes the full list for SwiftUI observers; look
 /// up a specific one with `draft(forRoadId:)`.
 @MainActor
-final class DraftStore: ObservableObject {
-    static let shared = DraftStore()
+public final class DraftStore: ObservableObject {
+    public static let shared = DraftStore()
 
     @Published private(set) var drafts: [Draft] = []
+
+    /// Public count for host apps that want to badge the Pending Bulletins
+    /// entry point. Observing the store via `@ObservedObject` will refresh
+    /// this whenever drafts are added, saved, or discarded.
+    public var count: Int { drafts.count }
 
     private let draftsDirectory: URL
 
@@ -181,7 +186,7 @@ final class DraftStore: ObservableObject {
                 drafts.append(updated)
             }
         } catch {
-            print("[BackroadStatus] Failed to persist draft: \(error)")
+            BackroadStatusLog.composer.error("Failed to persist draft: \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -225,7 +230,7 @@ final class DraftStore: ObservableObject {
         do {
             try data.write(to: url, options: [.atomic])
         } catch {
-            print("[BackroadStatus] Failed to persist draft photo \(id): \(error)")
+            BackroadStatusLog.composer.error("Failed to persist draft photo \(id, privacy: .public): \(error.localizedDescription, privacy: .public)")
         }
     }
 

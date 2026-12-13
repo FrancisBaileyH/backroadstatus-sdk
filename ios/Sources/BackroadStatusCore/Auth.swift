@@ -79,6 +79,8 @@ final class Auth: NSObject, OIDAuthStateChangeDelegate, OIDAuthStateErrorDelegat
             additionalParameters: nil
         )
 
+        BackroadStatusLog.auth.debug("Authorize URL: \(request.authorizationRequestURL().absoluteString, privacy: .public)")
+
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
@@ -168,7 +170,7 @@ final class Auth: NSObject, OIDAuthStateChangeDelegate, OIDAuthStateErrorDelegat
     /// next `isAuthenticated` check reports false and the host app re-
     /// prompts sign-in cleanly instead of looping on a dead refresh token.
     func authState(_ state: OIDAuthState, didEncounterAuthorizationError error: Error) {
-        print("[BackroadStatus Auth] Terminal authorization error: \(error.localizedDescription). Clearing stored tokens.")
+        BackroadStatusLog.auth.error("Terminal authorization error: \(error.localizedDescription, privacy: .public). Clearing stored tokens.")
         authState = nil
         TokenStore.clear()
     }

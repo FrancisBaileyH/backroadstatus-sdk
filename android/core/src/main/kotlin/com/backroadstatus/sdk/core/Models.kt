@@ -139,6 +139,11 @@ data class BulletinPhoto(
     val reference: String,
     val thumbnailReference: String,
     val caption: String,
+    /**
+     * `[lon, lat]` the server extracted from the photo's EXIF. Null when
+     * the photo had no GPS fix. The controller flattens the underlying
+     * `metadata.location` object into this field before responding.
+     */
     val location: List<Double>? = null,
 )
 

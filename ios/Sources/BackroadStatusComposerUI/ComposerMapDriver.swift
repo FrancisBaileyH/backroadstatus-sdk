@@ -35,6 +35,25 @@ public final class ComposerMapDriver: ObservableObject {
 
     private var lastFittedCoordCount: Int = 0
     private var styleAttached = false
+    /// Tracks whether we have already captured a pre-exclusion snapshot of
+    /// the host style's condition-layer filters for the current `pathId`.
+    /// Guards against a second `attach` / `installLayersAndReplay` pass
+    /// overwriting the snapshot with an already-excluded filter — which
+    /// would make the restore on `detach` leave the focused road hidden.
+    private var hasExcludedFocusedPath = false
+
+    /// Padding applied when fitting the camera to the focused road's
+    /// bounds. Hosts can set a bottom inset equal to any overlay (e.g.
+    /// a detail sheet) so the road lands in the visible portion of the
+    /// map rather than being hidden behind the overlay.
+    public var fitPadding: MapEdgeInsets = .all(30)
+
+    /// When false, the driver never auto-fits the camera on coordinate
+    /// updates — callers can trigger it explicitly via
+    /// ``fitToFocusedRoad()``. The composer relies on auto-fit (first
+    /// render = fit); the main-app focus flow disables it so an incidental
+    /// tap doesn't fling the user away from their current zoom.
+    public var autoFit: Bool = true
 
     public init() {}
 
@@ -54,6 +73,7 @@ public final class ComposerMapDriver: ObservableObject {
         let switchingPath = (self.provider === provider) && !self.pathId.isEmpty && self.pathId != pathId
         if switchingPath, let existing = self.provider {
             ComposerMapLayers.includeFocusedPath(provider: existing)
+            hasExcludedFocusedPath = false
         }
 
         self.provider = provider
@@ -94,12 +114,19 @@ public final class ComposerMapDriver: ObservableObject {
         lastKnownCoords = []
         lastKnownConditions = []
         lastFittedCoordCount = 0
+        hasExcludedFocusedPath = false
+        styleAttached = false
+        provider.onStyleLoaded = nil
+        self.provider = nil
     }
 
     private func installLayersAndReplay() {
         guard let provider else { return }
         BackroadStatusMapLayers.applyCanonicalConditionColors(provider: provider)
-        ComposerMapLayers.excludeFocusedPath(provider: provider, pathId: pathId)
+        if !hasExcludedFocusedPath, !pathId.isEmpty {
+            ComposerMapLayers.excludeFocusedPath(provider: provider, pathId: pathId)
+            hasExcludedFocusedPath = true
+        }
         ComposerMapLayers.installGeometryOverlay(provider: provider)
         ComposerMapLayers.installDistanceMarkerLayer(provider: provider)
         styleAttached = true
@@ -112,7 +139,7 @@ public final class ComposerMapDriver: ObservableObject {
         // If geometry already arrived (cache hit before style loaded),
         // fit to it. Otherwise wait for the composer's onChange to drive
         // the fit once GeometryStore / the API returns coords.
-        if lastKnownCoords.count >= 2 {
+        if autoFit, lastKnownCoords.count >= 2 {
             fitToCoordinates(lastKnownCoords)
             lastFittedCoordCount = lastKnownCoords.count
         }
@@ -125,9 +152,17 @@ public final class ComposerMapDriver: ObservableObject {
         lastKnownConditions = conditions
         pushOverlay()
 
-        guard coords.count > lastFittedCoordCount, coords.count >= 2 else { return }
+        guard autoFit, coords.count > lastFittedCoordCount, coords.count >= 2 else { return }
         lastFittedCoordCount = coords.count
         fitToCoordinates(coords)
+    }
+
+    /// Fits the camera to the current focused road using `fitPadding`.
+    /// No-op until coordinates have arrived. Hosts call this from a
+    /// "Zoom to Road" affordance when `autoFit` is disabled.
+    public func fitToFocusedRoad() {
+        guard lastKnownCoords.count >= 2 else { return }
+        fitToCoordinates(lastKnownCoords)
     }
 
     public func updateSliderMarkers(_ markers: [SliderMarker]) {
@@ -152,7 +187,7 @@ public final class ComposerMapDriver: ObservableObject {
         guard let provider else { return }
         let converted = coords.map { Coordinate(lonLat: $0) }
         guard let bounds = BoundingBox.fitting(converted) else { return }
-        provider.fit(bounds: bounds, padding: .all(30), animated: true)
+        provider.fit(bounds: bounds, padding: fitPadding, animated: true)
     }
 
     // MARK: - Slider markers (image-rasterized annotations)

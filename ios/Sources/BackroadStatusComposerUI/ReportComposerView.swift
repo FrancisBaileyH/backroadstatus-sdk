@@ -179,7 +179,7 @@ struct ReportComposerView<Map: View>: View {
             applyRoadDetail(detail)
             roadLoadError = nil
         } catch {
-            print("[Composer] API road fetch failed: \(error.localizedDescription) — isAuthenticated=\(BackroadStatus.shared.isAuthenticated) isAuthFailure=\(Self.isAuthFailure(error))")
+            BackroadStatusLog.composer.error("API road fetch failed: \(error.localizedDescription, privacy: .public) — isAuthenticated=\(BackroadStatus.shared.isAuthenticated, privacy: .public) isAuthFailure=\(Self.isAuthFailure(error), privacy: .public)")
             // Any auth-flavored failure → prompt sign-in rather than drop an
             // unactionable error card. Covers: the SDK clearing state after
             // a terminal invalid_grant (isAuthenticated becomes false), *and*
@@ -242,7 +242,7 @@ struct ReportComposerView<Map: View>: View {
             try await BackroadStatus.shared.signIn(presenting: presenter)
             await loadFullRoad()
         } catch {
-            print("[Composer] Sign-in failed: \(error.localizedDescription)")
+            BackroadStatusLog.composer.error("Sign-in failed: \(error.localizedDescription, privacy: .public)")
             cancelSignIn()
         }
     }
@@ -1033,7 +1033,7 @@ struct ReportComposerView<Map: View>: View {
                 photos[idx].isUploading = false
             }
         } catch {
-            print("[Composer] Eager upload for photo \(draftId) failed: \(error.localizedDescription)")
+            BackroadStatusLog.composer.error("Eager upload for photo \(draftId, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
             if let idx = photos.firstIndex(where: { $0.id == draftId }) {
                 photos[idx].uploadError = error.localizedDescription
                 photos[idx].isUploading = false
@@ -1617,7 +1617,7 @@ struct ReportComposerView<Map: View>: View {
             // Bytes gone from disk (user cleared app storage, etc.) → drop
             // the row rather than render a broken thumbnail.
             guard let data = draftStore.readPhoto(id: meta.id) else {
-                print("[Composer] Draft photo \(meta.id) bytes missing on disk, dropping row")
+                BackroadStatusLog.composer.notice("Draft photo \(meta.id, privacy: .public) bytes missing on disk, dropping row")
                 return nil
             }
             return DraftPhotoState(
@@ -1712,7 +1712,7 @@ struct ReportComposerView<Map: View>: View {
             case .completed(let bulletin):
                 submittedId = bulletin.id
             case .queued(let pending):
-                print("[Composer] Submission queued (\(pending.id); \(pending.pendingPhotoCount) photo(s) pending): \(pending.lastError ?? "unknown error")")
+                BackroadStatusLog.composer.notice("Submission queued (\(pending.id, privacy: .public); \(pending.pendingPhotoCount) photo(s) pending): \(pending.lastError ?? "unknown error", privacy: .public)")
                 queuedMessage = "You're offline. We'll finish submitting as soon as you're back online."
             }
             // Either way the user has "sent" the report. The submission
@@ -1724,7 +1724,7 @@ struct ReportComposerView<Map: View>: View {
             try? await Task.sleep(nanoseconds: 1_400_000_000)
             dismiss()
         } catch {
-            print("[Composer] Submit failed non-retryable: \(error.localizedDescription)")
+            BackroadStatusLog.composer.error("Submit failed non-retryable: \(error.localizedDescription, privacy: .public)")
             errorMessage = friendlySubmitError(error)
         }
     }

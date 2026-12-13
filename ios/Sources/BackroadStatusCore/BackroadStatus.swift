@@ -412,6 +412,9 @@ public struct BulletinPhoto: Decodable, Sendable {
     public let reference: String
     public let thumbnailReference: String
     public let caption: String
+    /// `[lon, lat]` the server extracted from the photo's EXIF. Nil when
+    /// the photo had no GPS fix. The controller flattens the underlying
+    /// `metadata.location` object into this field before responding.
     public let location: [Double]?
 }
 

@@ -1,4 +1,5 @@
 import Foundation
+import BackroadStatusCore
 
 /// Ensures a MapLibre style has a `glyphs` URL set so text-based symbol
 /// layers (the distance-marker overlay the composer installs) render
@@ -45,7 +46,7 @@ public enum StylePreparation {
             try modified.write(to: tempURL)
             return tempURL
         } catch {
-            print("[BackroadStatus] Style glyphs injection failed (\(error.localizedDescription)); using original style URL")
+            BackroadStatusLog.style.error("MapLibre glyphs injection failed (\(error.localizedDescription, privacy: .public)); using original style URL")
             return originalStyleURL
         }
     }

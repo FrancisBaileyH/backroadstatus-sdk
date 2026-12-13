@@ -57,7 +57,7 @@ final class APIClient {
             do {
                 dto = try decoder.decode(IntegrationPathDTO.self, from: lineData)
             } catch {
-                print("[BackroadStatus] NDJSON line decode failed: \(error); preview: \(line.prefix(200))")
+                BackroadStatusLog.api.error("NDJSON line decode failed: \(error.localizedDescription, privacy: .public); preview: \(line.prefix(200), privacy: .public)")
                 continue
             }
             await onRoad(dto.toRoadDetail())
@@ -142,7 +142,7 @@ final class APIClient {
 
         guard (200..<300).contains(http.statusCode) else {
             let body = String(data: respData, encoding: .utf8) ?? "<non-UTF8 body>"
-            print("[BackroadStatus] \(http.statusCode) \(url.absoluteString) — body: \(body.prefix(500))")
+            BackroadStatusLog.api.error("\(http.statusCode, privacy: .public) \(url.absoluteString, privacy: .public) — body: \(body.prefix(500), privacy: .public)")
             throw BackroadStatusError.apiError(status: http.statusCode, body: body)
         }
         return try decoder.decode(DraftPhoto.self, from: respData)
@@ -305,7 +305,7 @@ final class APIClient {
         let (data, http) = try await fetchWithAuthRetry(tokenProvider: tokenProvider, makeRequest: makeRequest)
         guard (200..<300).contains(http.statusCode) else {
             let body = String(data: data, encoding: .utf8) ?? "<non-UTF8 body>"
-            print("[BackroadStatus] \(http.statusCode) \(http.url?.absoluteString ?? "?") — body: \(body.prefix(1000))")
+            BackroadStatusLog.api.error("\(http.statusCode, privacy: .public) \(http.url?.absoluteString ?? "?", privacy: .public) — body: \(body.prefix(1000), privacy: .public)")
             throw BackroadStatusError.apiError(status: http.statusCode, body: body)
         }
         do {
@@ -314,10 +314,8 @@ final class APIClient {
             // Surface the first ~500 bytes of what the server actually returned
             // so decode mismatches are self-diagnosable.
             let preview = String(data: data.prefix(500), encoding: .utf8) ?? "<non-UTF8 body>"
-            // Print to Xcode console too — banners and short toasts are hard to
-            // read/copy and the preview is the thing you actually need.
-            print("[BackroadStatus] Decode failed for \(http.url?.absoluteString ?? "?"): \(error)")
-            print("[BackroadStatus] Body preview: \(preview)")
+            BackroadStatusLog.api.error("Decode failed for \(http.url?.absoluteString ?? "?", privacy: .public): \(error.localizedDescription, privacy: .public)")
+            BackroadStatusLog.api.error("Body preview: \(preview, privacy: .public)")
             throw BackroadStatusError.apiError(
                 status: http.statusCode,
                 body: "Decode failed: \(error). Body preview: \(preview)"
@@ -347,7 +345,7 @@ final class APIClient {
             return (firstBytes, firstHttp)
         }
 
-        print("[BackroadStatus] 401 \(firstReq.url?.absoluteString ?? "?") — forcing token refresh and retrying once")
+        BackroadStatusLog.api.notice("401 \(firstReq.url?.absoluteString ?? "?", privacy: .public) — forcing token refresh and retrying once")
         let refreshedToken = try await tokenProvider(true)
         let retryReq = makeRequest(refreshedToken)
         let (retryBytes, retryResp) = try await session.bytes(for: retryReq)
@@ -388,7 +386,7 @@ final class APIClient {
             return (data, http)
         }
 
-        print("[BackroadStatus] 401 \(firstReq.url?.absoluteString ?? "?") — forcing token refresh and retrying once")
+        BackroadStatusLog.api.notice("401 \(firstReq.url?.absoluteString ?? "?", privacy: .public) — forcing token refresh and retrying once")
         let refreshedToken = try await tokenProvider(true)
         let retryReq = makeRequest(refreshedToken)
         let (retryData, retryResponse) = try await session.data(for: retryReq)
