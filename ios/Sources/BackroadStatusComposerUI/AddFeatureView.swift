@@ -79,6 +79,7 @@ struct AddFeatureView<Map: View>: View {
     @State private var markerPosition: [Double]?
     @State private var comment: String = ""
     @State private var errorMessage: String?
+    @FocusState private var commentFocused: Bool
 
     /// Shared driver installs the focused-path overlay + distance markers,
     /// and diff-pushes feature pins on the picker map. Same class the main
@@ -135,6 +136,7 @@ struct AddFeatureView<Map: View>: View {
                 Section {
                     TextField("Describe the feature…", text: $comment, axis: .vertical)
                         .lineLimit(2...4)
+                        .focused($commentFocused)
                         .onChange(of: comment) { new in
                             if new.count > 200 { comment = String(new.prefix(200)) }
                         }
@@ -158,6 +160,10 @@ struct AddFeatureView<Map: View>: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") { save() }.disabled(!canSave)
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") { commentFocused = false }
                 }
             }
         }

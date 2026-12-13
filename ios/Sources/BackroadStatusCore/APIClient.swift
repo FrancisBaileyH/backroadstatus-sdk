@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 
 /// Hands back a fresh bearer token. The `forceRefresh` flag is set when the
 /// server rejects the previous token with 401 — ``APIClient`` retries each

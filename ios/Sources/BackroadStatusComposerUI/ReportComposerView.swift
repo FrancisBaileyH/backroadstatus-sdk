@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import PhotosUI
+import OSLog
 import BackroadStatusCore
 import BackroadStatusMapKit
 
@@ -89,13 +90,6 @@ struct ReportComposerView<Map: View>: View {
     @State private var geometry: RoadGeometry
     @State private var pickerItems: [PhotosPickerItem] = []
     @State private var photos: [DraftPhotoState] = []
-    /// Drives the SwiftUI `.photosPicker(isPresented:)` modifier so we can
-    /// trigger the library sheet from a menu item (the inline `PhotosPicker`
-    /// button can't be activated programmatically).
-    @State private var showLibraryPicker: Bool = false
-    /// Drives the `.fullScreenCover` that hosts `UIImagePickerController` in
-    /// camera mode. Only ever set true when `cameraAvailable` is true.
-    @State private var showCameraPicker: Bool = false
     @State private var discoveredFeatures: [RoadFeatureDetail] = []
     @State private var featureStatuses: [String: FeatureStatus] = [:]
     /// New type the user picked for a Changed feature (keyed by feature id).
@@ -827,71 +821,21 @@ struct ReportComposerView<Map: View>: View {
         }
     }
 
-    /// Entry point for adding photos. If the host app has opted into the
-    /// camera (`NSCameraUsageDescription` set *and* the device has a camera),
-    /// shows a menu with both capture and library picks; otherwise falls back
-    /// to the original library-only PhotosPicker button. The library sheet is
-    /// driven by `.photosPicker(isPresented:)` so we can present it from a
-    /// menu item (inline `PhotosPicker` labels can't be triggered in code).
     @ViewBuilder
     private var addPhotosControl: some View {
         let remaining = Composer.maxPhotos - photos.count
-        Group {
-            if Self.cameraAvailable {
-                Menu {
-                    Button {
-                        showCameraPicker = true
-                    } label: {
-                        Label("Take Photo", systemImage: "camera")
-                    }
-                    Button {
-                        showLibraryPicker = true
-                    } label: {
-                        Label("Choose from Library", systemImage: "photo.on.rectangle.angled")
-                    }
-                } label: {
-                    Label("Add photos", systemImage: "photo.on.rectangle.angled")
-                }
-            } else {
-                PhotosPicker(
-                    selection: $pickerItems,
-                    maxSelectionCount: remaining,
-                    matching: .images,
-                    photoLibrary: .shared()
-                ) {
-                    Label("Add photos", systemImage: "photo.on.rectangle.angled")
-                }
-            }
+        PhotosPicker(
+            selection: $pickerItems,
+            maxSelectionCount: remaining,
+            matching: .images,
+            photoLibrary: .shared()
+        ) {
+            Label("Add photos", systemImage: "photo.on.rectangle.angled")
         }
         .onChange(of: pickerItems) { items in
             Task { await ingest(pickerItems: items) }
         }
         .disabled(photos.count >= Composer.maxPhotos)
-        .photosPicker(
-            isPresented: $showLibraryPicker,
-            selection: $pickerItems,
-            maxSelectionCount: remaining,
-            matching: .images,
-            photoLibrary: .shared()
-        )
-        .fullScreenCover(isPresented: $showCameraPicker) {
-            CameraPicker { image in
-                showCameraPicker = false
-                guard let image else { return }
-                Task { await ingest(cameraImage: image) }
-            }
-            .ignoresSafeArea()
-        }
-    }
-
-    /// True when both the device has a camera *and* the host app has set
-    /// `NSCameraUsageDescription` in its Info.plist. The second check matters
-    /// because iOS crashes the app if you present a camera picker without
-    /// the usage description, so we fall back to library-only when it's
-    /// missing rather than risk a bad integration.
-    static var cameraAvailable: Bool {
-        UIImagePickerController.isSourceTypeAvailable(.camera)
-            && (Bundle.main.object(forInfoDictionaryKey: "NSCameraUsageDescription") as? String)?.isEmpty == false
     }
 
     private func photoRow(photo: Binding<DraftPhotoState>) -> some View {
@@ -992,15 +936,6 @@ struct ReportComposerView<Map: View>: View {
             await ingest(photoData: data)
         }
         pickerItems = []
-    }
-
-    /// Camera path: JPEG-encode the captured `UIImage` and run it through the
-    /// same ingest pipeline library picks use.
-    @MainActor
-    private func ingest(cameraImage image: UIImage) async {
-        guard photos.count < Composer.maxPhotos else { return }
-        guard let data = image.jpegData(compressionQuality: 0.85) else { return }
-        await ingest(photoData: data)
     }
 
     @MainActor
@@ -2065,44 +2000,6 @@ struct DraftPhotoState: Identifiable {
     var previewImage: Image? {
         guard let uiImage = UIImage(data: data) else { return nil }
         return Image(uiImage: uiImage)
-    }
-}
-
-/// Thin SwiftUI wrapper around `UIImagePickerController` in camera mode.
-/// We use UIImagePicker rather than AVFoundation because it's the lowest-
-/// friction way to get a stock capture UI that handles rotation, focus,
-/// flash, and the preview/retake flow — matching what users expect from
-/// a system "Take Photo" button. The callback fires with the captured
-/// `UIImage` (or nil if the user cancels).
-struct CameraPicker: UIViewControllerRepresentable {
-    let onResult: (UIImage?) -> Void
-
-    func makeUIViewController(context: Context) -> UIImagePickerController {
-        let vc = UIImagePickerController()
-        vc.sourceType = .camera
-        vc.allowsEditing = false
-        vc.delegate = context.coordinator
-        return vc
-    }
-
-    func updateUIViewController(_ uiViewController: UIImagePickerController, context: Context) {}
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onResult: onResult)
-    }
-
-    final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
-        let onResult: (UIImage?) -> Void
-        init(onResult: @escaping (UIImage?) -> Void) {
-            self.onResult = onResult
-        }
-        func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
-            let image = (info[.originalImage] as? UIImage)
-            onResult(image)
-        }
-        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
-            onResult(nil)
-        }
     }
 }
 

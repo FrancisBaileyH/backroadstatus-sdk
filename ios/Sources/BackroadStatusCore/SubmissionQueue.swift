@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import OSLog
 
 /// Lifecycle of a persisted submission. `.queued` is transient — the queue
 /// retries it automatically on connectivity flips. `.failed` is parked —

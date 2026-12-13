@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 import BackroadStatusCore
 
 /// Per-photo metadata persisted with a draft. The bytes live in a sidecar

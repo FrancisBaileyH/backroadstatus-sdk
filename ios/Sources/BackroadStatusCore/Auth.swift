@@ -1,5 +1,6 @@
 import Foundation
 import UIKit
+import OSLog
 import AppAuth
 
 /// Handles the OAuth 2.1 authorization-code + PKCE flow via AppAuth-iOS.

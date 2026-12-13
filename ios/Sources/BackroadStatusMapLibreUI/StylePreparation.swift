@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 import BackroadStatusCore
 
 /// Ensures a MapLibre style has a `glyphs` URL set so text-based symbol
