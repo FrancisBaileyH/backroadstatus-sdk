@@ -118,6 +118,20 @@ class BackroadStatus private constructor() {
     }
 
     /**
+     * Global recent-bulletins feed across all roads, newest first. Mirrors
+     * the server's `/bulletins/feed` endpoint used by the web home page.
+     * Not cached offline — the recent view is intended for live use.
+     */
+    suspend fun bulletinsFeed(
+        context: Context,
+        page: Int = 0,
+        pageSize: Int = 20,
+    ): BulletinPage {
+        val config = requireConfig()
+        return api.bulletinsFeed(tokenProvider(context), config.issuer, page, pageSize)
+    }
+
+    /**
      * Captures `auth` and `config` in a closure the API layer invokes to
      * fetch a bearer token — once at the start of each request, and again
      * (with `forceRefresh = true`) only when the first attempt comes back

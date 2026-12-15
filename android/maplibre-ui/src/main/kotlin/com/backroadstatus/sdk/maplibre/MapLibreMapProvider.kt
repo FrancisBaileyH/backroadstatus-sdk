@@ -62,8 +62,13 @@ class MapLibreMapProvider(
     override var onTap: ((Coordinate) -> Unit)? = null
 
     init {
+        // Only consume the tap if the host wired up an onTap handler.
+        // Returning `true` unconditionally swallows the event and starves
+        // any other listener the host registered — e.g. a tap hit-tester
+        // added before this provider was constructed.
         mapLibreMap.addOnMapClickListener { point ->
-            onTap?.invoke(Coordinate(longitude = point.longitude, latitude = point.latitude))
+            val handler = onTap ?: return@addOnMapClickListener false
+            handler(Coordinate(longitude = point.longitude, latitude = point.latitude))
             true
         }
     }
@@ -88,6 +93,21 @@ class MapLibreMapProvider(
 
     override val isStyleReady: Boolean
         get() = styleLoadedInternal && styleRef?.isFullyLoaded == true
+
+    /**
+     * Attach the provider to a [Style] that was loaded externally — i.e.
+     * a host that calls [MapLibreMap.setStyle] directly and wants to use
+     * this provider for its overlay/annotation APIs without re-loading
+     * the style. Idempotent; calling it with the same style is a no-op.
+     */
+    fun adoptExistingStyle(style: Style) {
+        if (styleRef === style && styleLoadedInternal) return
+        styleRef = style
+        styleLoadedInternal = true
+        ensureAnnotationScaffolding(style)
+        applyUserLocation()
+        onStyleLoaded?.invoke()
+    }
 
     // --- Sources ---
 

@@ -88,9 +88,13 @@ fun AddFeatureScreen(
     val canSave = selectedType != null && markerPosition != null
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.surfaceVariant,
         topBar = {
             TopAppBar(
                 title = { Text("Add Feature") },
+                colors = androidx.compose.material3.TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                ),
                 navigationIcon = {
                     TextButton(onClick = onCancel) { Text("Cancel") }
                 },
@@ -160,17 +164,22 @@ fun AddFeatureScreen(
 
             // Comment.
             SectionHeader("Comment (Optional)")
-            TextField(
-                value = comment,
-                onValueChange = { new -> comment = if (new.length > 200) new.take(200) else new },
-                placeholder = { Text("Describe the feature…") },
-                minLines = 2,
-                maxLines = 4,
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
-                colors = borderlessTextFieldColors(),
-            )
+                    .padding(horizontal = 16.dp)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHighest, RoundedCornerShape(10.dp)),
+            ) {
+                TextField(
+                    value = comment,
+                    onValueChange = { new -> comment = if (new.length > 200) new.take(200) else new },
+                    placeholder = { Text("Describe the feature…") },
+                    minLines = 2,
+                    maxLines = 4,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = borderlessTextFieldColors(),
+                )
+            }
             SectionFooter("Maximum 200 characters.")
 
             errorMessage?.let { msg ->
@@ -223,7 +232,7 @@ private fun TypePickerRow(
             val isSelected = selected == type
             val bg = if (isSelected)
                 MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
-            else MaterialTheme.colorScheme.surfaceVariant
+            else MaterialTheme.colorScheme.surfaceContainerHighest
             val fg = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
             Column(
                 modifier = Modifier

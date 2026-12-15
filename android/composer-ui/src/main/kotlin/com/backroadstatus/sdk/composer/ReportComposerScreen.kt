@@ -495,10 +495,13 @@ fun BackroadStatusReportScreen(
 
     // --- UI ---
     Scaffold(
-        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        containerColor = MaterialTheme.colorScheme.surfaceVariant,
         topBar = {
             CenterAlignedTopAppBar(
                 title = { Text("Create report") },
+                colors = androidx.compose.material3.TopAppBarDefaults.centerAlignedTopAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                ),
                 navigationIcon = {
                     TextButton(
                         enabled = !busy,
@@ -881,7 +884,11 @@ fun BackroadStatusReportScreen(
 
     if (showAddFeatureSheet) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ModalBottomSheet(onDismissRequest = { showAddFeatureSheet = false }, sheetState = sheetState) {
+        ModalBottomSheet(
+            onDismissRequest = { showAddFeatureSheet = false },
+            sheetState = sheetState,
+            containerColor = MaterialTheme.colorScheme.surfaceVariant,
+        ) {
             AddFeatureScreen(
                 pathId = currentRoadId,
                 mapStyleUrl = mapStyleUrl,
@@ -951,7 +958,7 @@ private fun GroupedSection(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(10.dp))
+                .background(MaterialTheme.colorScheme.surfaceContainerHighest, RoundedCornerShape(10.dp))
                 .padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) { content() }

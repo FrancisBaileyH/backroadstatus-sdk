@@ -133,6 +133,16 @@ internal class ApiClient(
         return getDecoded(url, tokenProvider)
     }
 
+    suspend fun bulletinsFeed(
+        tokenProvider: TokenProvider,
+        issuer: String,
+        page: Int,
+        pageSize: Int,
+    ): BulletinPage {
+        val url = "${integrationsV1(issuer)}/bulletins/feed?page=$page&pageSize=$pageSize"
+        return getDecoded(url, tokenProvider)
+    }
+
     suspend fun uploadDraftPhoto(
         tokenProvider: TokenProvider,
         issuer: String,

@@ -1,6 +1,8 @@
 package com.backroadstatus.sdk.core
 
 import android.content.Context
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 
@@ -46,7 +48,14 @@ class GeometryDownloader {
         context: Context,
         bounds: GeographicBounds,
         onProgress: (Progress) -> Unit = {},
-    ) {
+    ) = withContext(Dispatchers.IO) {
+        // Pinned to IO because the stream does blocking socket reads via
+        // OkHttp's BufferedSource.readUtf8Line(); any caller that passes
+        // Dispatchers.Main (or an Android app scope on Main) would trip
+        // StrictMode's NetworkOnMainThreadException mid-stream, aborting
+        // the download with whatever roads had already landed in
+        // GeometryStore. Owning the dispatcher here means callers can
+        // invoke us safely from any coroutine context.
         val config = BackroadStatus.shared.requireConfig()
         val tokenProvider = BackroadStatus.shared.tokenProvider(context)
 
