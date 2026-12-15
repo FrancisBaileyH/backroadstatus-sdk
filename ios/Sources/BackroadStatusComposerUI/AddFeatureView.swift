@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import BackroadStatusCore
 import BackroadStatusMapKit
 
@@ -163,7 +164,12 @@ struct AddFeatureView<Map: View>: View {
                 }
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
-                    Button("Done") { commentFocused = false }
+                    Button("Done") {
+                        UIApplication.shared.sendAction(
+                            #selector(UIResponder.resignFirstResponder),
+                            to: nil, from: nil, for: nil
+                        )
+                    }
                 }
             }
         }
