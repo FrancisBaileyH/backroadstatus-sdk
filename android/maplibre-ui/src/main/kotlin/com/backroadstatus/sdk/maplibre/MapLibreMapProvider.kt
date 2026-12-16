@@ -250,6 +250,12 @@ class MapLibreMapProvider(
     @SuppressLint("MissingPermission")
     private fun applyUserLocation() {
         val style = styleRef ?: return
+        // A newer style load can preempt ours between the `styleRef`
+        // snapshot and the native `addImage` calls the location component
+        // makes, in which case MapLibre throws `IllegalStateException`.
+        // Bail cleanly — a subsequent `adoptExistingStyle` will re-enter
+        // this path against the new style.
+        if (!style.isFullyLoaded) return
         if (!hasLocationPermission()) return
         val lc = mapLibreMap.locationComponent
         try {
@@ -266,6 +272,10 @@ class MapLibreMapProvider(
             lc.renderMode = RenderMode.NORMAL
         } catch (_: SecurityException) {
             // Permission revoked between the check above and the call.
+        } catch (_: IllegalStateException) {
+            // Style flipped underneath us between `isFullyLoaded` and the
+            // native call. Harmless — the next adoptExistingStyle will
+            // reapply.
         }
     }
 

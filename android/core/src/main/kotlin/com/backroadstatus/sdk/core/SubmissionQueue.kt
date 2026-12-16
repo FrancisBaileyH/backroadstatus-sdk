@@ -4,7 +4,6 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -124,11 +123,21 @@ class SubmissionQueue internal constructor(
     private val _pending = MutableStateFlow<List<PendingSubmission>>(emptyList())
     val pending: StateFlow<List<PendingSubmission>> = _pending.asStateFlow()
 
-    private val _isNetworkAvailable = MutableStateFlow(true)
-    val isNetworkAvailable: StateFlow<Boolean> = _isNetworkAvailable.asStateFlow()
-
     private val connectivityManager =
         context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+
+    private val _isNetworkAvailable = MutableStateFlow(currentlyOnline(connectivityManager))
+    val isNetworkAvailable: StateFlow<Boolean> = _isNetworkAvailable.asStateFlow()
+
+    /**
+     * Last time [retryAll] was kicked off by the connectivity monitor. Used
+     * to debounce the firehose of `onAvailable` callbacks Android emits
+     * during a network transition (cell ↔ WiFi handoffs, captive-portal
+     * resolution, etc.) — without it we'd restart the sweep several times
+     * per second.
+     */
+    private var lastMonitorRetryMs: Long = 0L
+
     private val networkCallback: ConnectivityManager.NetworkCallback
 
     init {
@@ -136,25 +145,58 @@ class SubmissionQueue internal constructor(
         reloadPending()
         networkCallback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                val becameOnline = !_isNetworkAvailable.value
                 _isNetworkAvailable.value = true
-                if (becameOnline && _pending.value.isNotEmpty()) {
-                    Log.i(
-                        "BackroadStatus",
-                        "Connectivity restored — retrying ${_pending.value.size} pending submission(s)",
-                    )
-                    scope.launch { retryAll() }
-                }
+                maybeSweepOnConnectivity("default-network available")
             }
 
             override fun onLost(network: Network) {
-                _isNetworkAvailable.value = false
+                _isNetworkAvailable.value = currentlyOnline(connectivityManager)
+            }
+
+            override fun onCapabilitiesChanged(
+                network: Network,
+                caps: NetworkCapabilities,
+            ) {
+                // Captive-portal flip — went from "connected but no
+                // internet" to "validated internet reachable". Treat as a
+                // fresh connectivity window and sweep.
+                if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                    _isNetworkAvailable.value = true
+                    maybeSweepOnConnectivity("default-network validated")
+                }
             }
         }
-        val request = NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .build()
-        connectivityManager.registerNetworkCallback(request, networkCallback)
+        // Default-network callback (vs. per-network): we only care about the
+        // network the system would actually route traffic through, and
+        // tracking a single network side-steps the multi-callback races the
+        // per-network variant produces during cell ↔ WiFi handoffs.
+        connectivityManager.registerDefaultNetworkCallback(networkCallback)
+        // Cold-start retry: if the process relaunched (or the queue was
+        // instantiated) while already online and there are pending entries
+        // on disk, nothing will fire a connectivity *transition* to kick us
+        // — the device never left `onAvailable`. Sweep once at init so
+        // queued bulletins written in a prior session don't sit forever.
+        scope.launch {
+            if (_pending.value.isNotEmpty() && _isNetworkAvailable.value) {
+                Log.i(
+                    "BackroadStatus",
+                    "Cold-start sweep — ${_pending.value.size} pending submission(s) on disk",
+                )
+                retryAll()
+            }
+        }
+    }
+
+    private fun maybeSweepOnConnectivity(reason: String) {
+        if (_pending.value.isEmpty()) return
+        val now = System.currentTimeMillis()
+        if (now - lastMonitorRetryMs < CONNECTIVITY_DEBOUNCE_MS) return
+        lastMonitorRetryMs = now
+        Log.i(
+            "BackroadStatus",
+            "Connectivity sweep ($reason) — retrying ${_pending.value.size} pending submission(s)",
+        )
+        scope.launch { retryAll() }
     }
 
     // MARK: Public API
@@ -165,19 +207,6 @@ class SubmissionQueue internal constructor(
         roadName: String? = null,
         draftSnapshot: ByteArray? = null,
     ): SubmissionOutcome {
-        // Collapse any prior attempts for this same bulletin. The composer
-        // keeps `clientSubmissionId` stable across submit taps, so a user
-        // tapping Submit after a parked `.failed` entry (e.g. offline token
-        // refresh) would otherwise stack a fresh row in the tray on every
-        // tap. The server already dedupes on `clientSubmissionId`; mirror
-        // that on-device so the tray carries at most one row per bulletin.
-        for (item in _pending.value) {
-            if (item.clientSubmissionId == input.clientSubmissionId) {
-                removeFromDisk(item.id)
-            }
-        }
-        reloadPending()
-
         val entry = StoredSubmission(
             id = UUID.randomUUID().toString(),
             input = input,
@@ -189,6 +218,32 @@ class SubmissionQueue internal constructor(
             draftSnapshot = draftSnapshot,
         )
         val memory: Map<String, ByteArray> = photos.associate { it.id to it.data }
+
+        // Write-ahead: persist photo bytes and the entry to disk BEFORE we
+        // touch the network or the old same-clientSubmissionId entries. If
+        // the process is killed at any point from here on, the submission
+        // survives and either the cold-start sweep or a manual retry
+        // picks it up. Writing the new entry first (and the old removal
+        // second) also means there's no window where the user has no
+        // on-disk record of this bulletin.
+        for (photo in photos) {
+            if (photo.reference == null) savePhotoBytes(entry.id, photo.id, photo.data)
+        }
+        saveToDisk(entry)
+
+        // Collapse any prior attempts for this same bulletin. The composer
+        // keeps `clientSubmissionId` stable across submit taps, so a user
+        // tapping Submit after a parked `.failed` entry (e.g. offline token
+        // refresh) would otherwise stack a fresh row in the tray on every
+        // tap. The server already dedupes on `clientSubmissionId`; mirror
+        // that on-device so the tray carries at most one row per bulletin.
+        for (item in _pending.value) {
+            if (item.clientSubmissionId == input.clientSubmissionId && item.id != entry.id) {
+                removeFromDisk(item.id)
+            }
+        }
+        reloadPending()
+
         return attempt(entry, memoryPhotos = memory)
     }
 
@@ -478,6 +533,20 @@ class SubmissionQueue internal constructor(
     )
 
     companion object {
+        /**
+         * How long to coalesce back-to-back connectivity events into one
+         * retry sweep. Android fires `onAvailable` + `onCapabilitiesChanged`
+         * repeatedly during a network transition; without this guard we'd
+         * run the sweep several times per second.
+         */
+        private const val CONNECTIVITY_DEBOUNCE_MS: Long = 2_500L
+
+        private fun currentlyOnline(cm: ConnectivityManager): Boolean {
+            val active = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(active) ?: return false
+            return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        }
+
         private val json: Json = Json {
             ignoreUnknownKeys = true
             encodeDefaults = true

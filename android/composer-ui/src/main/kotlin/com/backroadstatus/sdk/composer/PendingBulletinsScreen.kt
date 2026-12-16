@@ -23,10 +23,8 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -90,45 +88,45 @@ fun BackroadStatusPendingBulletinsScreen(
     var missingSnapshotMessage by remember { mutableStateOf<String?>(null) }
     var editingDraft by remember { mutableStateOf<String?>(null) } // roadId
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("Pending bulletins") },
-                navigationIcon = { TextButton(onClick = onDismiss) { Text("Close") } },
-            )
-        },
-    ) { padding ->
-        if (items.isEmpty()) {
-            Box(modifier = Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Icon(Icons.Filled.Inbox, contentDescription = null, modifier = Modifier.size(56.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text("Nothing pending", style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        "Drafts you're working on, and submissions waiting to send, will show up here.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    // No self-owned toolbar — the host supplies its own navigation chrome
+    // (parity with iOS, which just sets `.navigationTitle` on the parent
+    // NavigationStack). `onDismiss` is still exposed for callers that want
+    // a Close affordance from inside a composer flow (Edit/Revert), but the
+    // tab-embedded host doesn't wire one up.
+    if (items.isEmpty()) {
+        Box(
+            modifier = Modifier.fillMaxSize().padding(horizontal = 32.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Icon(Icons.Filled.Inbox, contentDescription = null, modifier = Modifier.size(56.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("Nothing pending", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "Drafts you're working on, and submissions waiting to send, will show up here.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                )
+            }
+        }
+    } else {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(vertical = 8.dp),
+        ) {
+            items(items, key = { it.rowKey }) { item ->
+                when (item) {
+                    is PendingItem.DraftItem -> DraftRow(
+                        draft = item.draft,
+                        onTap = { editingDraft = item.draft.roadId },
+                        onDiscard = { discardDraftTarget = item.draft },
+                    )
+                    is PendingItem.SubmissionItem -> SubmissionRow(
+                        submission = item.submission,
+                        onTap = { actionSheetTarget = item.submission },
                     )
                 }
-            }
-        } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize().padding(padding),
-                contentPadding = PaddingValues(vertical = 8.dp),
-            ) {
-                items(items, key = { it.rowKey }) { item ->
-                    when (item) {
-                        is PendingItem.DraftItem -> DraftRow(
-                            draft = item.draft,
-                            onTap = { editingDraft = item.draft.roadId },
-                            onDiscard = { discardDraftTarget = item.draft },
-                        )
-                        is PendingItem.SubmissionItem -> SubmissionRow(
-                            submission = item.submission,
-                            onTap = { actionSheetTarget = item.submission },
-                        )
-                    }
-                    HorizontalDivider()
-                }
+                HorizontalDivider()
             }
         }
     }
@@ -247,12 +245,13 @@ fun BackroadStatusPendingBulletinsScreen(
             BackroadStatusReportScreen(
                 roadId = roadId,
                 mapStyleUrl = mapStyleUrl,
-                onRevert = {
-                    // Edit-of-pending-submission revert path. The restoration
-                    // payload is currently held per-call inside `performEdit`
-                    // and dropped on dismissal; wiring it through for Revert
-                    // is tracked separately from the drafts work.
-                },
+                // onRevert left null — a non-null lambda flips the composer
+                // into iOS's silent-revert Cancel path, but Android's Revert
+                // isn't wired yet. Nil here falls through to the regular
+                // "Save for later / Discard / Keep editing" cancel dialog so
+                // tapping Cancel on an edit-of-pending doesn't silently
+                // delete the user's work.
+                onRevert = null,
                 onDismiss = { editingDraft = null },
                 mapBuilder = mapBuilder,
             )
