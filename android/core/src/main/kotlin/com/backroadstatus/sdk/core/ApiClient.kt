@@ -6,6 +6,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
@@ -86,6 +87,11 @@ internal class ApiClient(
         }
     }
 
+    suspend fun syncContent(tokenProvider: TokenProvider, issuer: String, request: JsonObject): JsonObject {
+        val url = "${integrationsV1(issuer)}/content/sync"
+        return postDecoded(url, tokenProvider, json.encodeToString(JsonObject.serializer(), request))
+    }
+
     suspend fun me(tokenProvider: TokenProvider, issuer: String): MeResponse {
         val url = "${integrationsV1(issuer)}/me"
         return getDecoded(url, tokenProvider)
@@ -104,6 +110,32 @@ internal class ApiClient(
         val url = "${integrationsV1(issuer)}/bulletins"
         val bodyString = json.encodeToString(CreateBulletinInput.serializer(), input)
         return postDecoded(url, tokenProvider, bodyString)
+    }
+
+    suspend fun updateBulletin(
+        tokenProvider: TokenProvider,
+        issuer: String,
+        id: String,
+        input: UpdateBulletinInput,
+    ): Bulletin {
+        val url = "${integrationsV1(issuer)}/bulletins/$id"
+        val bodyString = json.encodeToString(UpdateBulletinInput.serializer(), input)
+        return putDecoded(url, tokenProvider, bodyString)
+    }
+
+    suspend fun deleteBulletin(
+        tokenProvider: TokenProvider,
+        issuer: String,
+        id: String,
+    ) {
+        val url = "${integrationsV1(issuer)}/bulletins/$id"
+        val (bodyString, http) = fetchWithAuthRetry(tokenProvider) { token ->
+            Request.Builder().url(url).delete().applyCommonHeaders(token).build()
+        }
+        if (!http.isSuccessful) {
+            Log.w(TAG, "${http.code} DELETE $url — body: ${bodyString.take(500)}")
+            throw BackroadStatusError.ApiError(http.code, bodyString)
+        }
     }
 
     suspend fun road(tokenProvider: TokenProvider, issuer: String, id: String): RoadDetail {
@@ -199,6 +231,18 @@ internal class ApiClient(
         Request.Builder()
             .url(url)
             .post(bodyString.toRequestBody(jsonMediaType))
+            .applyCommonHeaders(token)
+            .build()
+    }
+
+    private suspend inline fun <reified T> putDecoded(
+        url: String,
+        noinline tokenProvider: TokenProvider,
+        bodyString: String,
+    ): T = sendDecoded(url, tokenProvider) { token ->
+        Request.Builder()
+            .url(url)
+            .put(bodyString.toRequestBody(jsonMediaType))
             .applyCommonHeaders(token)
             .build()
     }

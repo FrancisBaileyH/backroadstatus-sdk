@@ -1,5 +1,6 @@
 package com.backroadstatus.sdk.core
 
+import kotlinx.serialization.json.JsonObject
 import android.content.Context
 import androidx.activity.ComponentActivity
 
@@ -72,6 +73,12 @@ class BackroadStatus private constructor() {
         auth.signOut(context.applicationContext)
     }
 
+    /** Syncs user content through the configured issuer and normal token refresh path. */
+    suspend fun syncContent(context: Context, request: JsonObject): JsonObject {
+        val config = requireConfig()
+        return api.syncContent(tokenProvider(context), config.issuer, request)
+    }
+
     suspend fun me(context: Context): MeResponse {
         val config = requireConfig()
         return api.me(tokenProvider(context), config.issuer)
@@ -90,6 +97,25 @@ class BackroadStatus private constructor() {
     suspend fun createBulletin(context: Context, input: CreateBulletinInput): Bulletin {
         val config = requireConfig()
         return api.createBulletin(tokenProvider(context), config.issuer, input)
+    }
+
+    /**
+     * Updates an existing bulletin via `PUT /bulletins/{id}`. Edits
+     * bypass the submission queue — the server enforces a 7-day edit
+     * window and ownership; callers should guard the UI accordingly.
+     */
+    suspend fun updateBulletin(context: Context, id: String, input: UpdateBulletinInput): Bulletin {
+        val config = requireConfig()
+        return api.updateBulletin(tokenProvider(context), config.issuer, id, input)
+    }
+
+    /**
+     * Deletes a bulletin via `DELETE /bulletins/{id}`. Online-only (no
+     * queue). Server enforces a 48-hour delete window and ownership.
+     */
+    suspend fun deleteBulletin(context: Context, id: String) {
+        val config = requireConfig()
+        api.deleteBulletin(tokenProvider(context), config.issuer, id)
     }
 
     /**

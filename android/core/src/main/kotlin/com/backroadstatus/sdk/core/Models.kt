@@ -115,7 +115,68 @@ data class Bulletin(
     val conditionRatings: List<BulletinConditionRating> = emptyList(),
     val photos: List<BulletinPhoto> = emptyList(),
     val vehicles: List<BulletinVehicle> = emptyList(),
+    /**
+     * Feature-state deltas the author submitted alongside this bulletin.
+     * The server stores verified/changed/removed/created rows so the
+     * composer can reconstruct the author's intent when editing.
+     */
+    val featureUpdates: List<BulletinFeatureUpdate> = emptyList(),
 )
+
+/**
+ * One row in `Bulletin.featureUpdates`. Mirrors the server's response
+ * shape for `/bulletins/{id}`'s `featureUpdates` entries:
+ *  - `created = true` → the author added this feature at submit time.
+ *    [featureId] is the newly-created feature id.
+ *  - `removed = true` → the author marked the existing feature as gone.
+ *  - `finalType != previousType` → author re-typed the feature.
+ *  - otherwise → a plain verified / commented check-in.
+ */
+@Serializable
+data class BulletinFeatureUpdate(
+    val featureId: String? = null,
+    val finalType: String,
+    val previousType: String? = null,
+    val previousDescription: String? = null,
+    val position: List<Double>? = null,
+    val distanceMeters: Double? = null,
+    val comment: String? = null,
+    val removed: Boolean = false,
+    val created: Boolean = false,
+)
+
+/**
+ * Body for `PUT /bulletins/{id}`. Shape matches the server's edit
+ * endpoint — identical to [CreateBulletinInput] minus `pathId` (which
+ * isn't movable) and `clientSubmissionId` (edits don't idempotency-key).
+ */
+@Serializable
+data class UpdateBulletinInput(
+    val reportDate: String,
+    val description: String,
+    var photos: List<PhotoInput> = emptyList(),
+    val conditionRatings: List<ConditionRatingInput> = emptyList(),
+    val vehicles: List<VehicleInput> = emptyList(),
+    val featureUpdates: List<FeatureUpdateInput> = emptyList(),
+) {
+    companion object {
+        operator fun invoke(
+            reportDate: Date = Date(),
+            description: String,
+            photos: List<PhotoInput> = emptyList(),
+            conditionRatings: List<ConditionRatingInput> = emptyList(),
+            vehicles: List<VehicleInput> = emptyList(),
+            featureUpdates: List<FeatureUpdateInput> = emptyList(),
+        ): UpdateBulletinInput = UpdateBulletinInput(
+            reportDate = CreateBulletinInput.formatReportDate(reportDate),
+            description = description,
+            photos = photos,
+            conditionRatings = conditionRatings,
+            vehicles = vehicles,
+            featureUpdates = featureUpdates,
+        )
+    }
+}
 
 @Serializable
 data class BulletinPage(

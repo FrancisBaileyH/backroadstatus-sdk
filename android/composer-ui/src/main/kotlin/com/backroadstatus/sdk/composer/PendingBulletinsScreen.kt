@@ -61,6 +61,18 @@ fun BackroadStatusPendingBulletinsScreen(
     onDismiss: () -> Unit,
     mapBuilder: @Composable (ComposerMapBinding) -> Unit,
 ) {
+    BackroadStatusPendingBulletinsScreen(mapStyleUrl, onDismiss, onOpenReport = null, mapBuilder = mapBuilder)
+}
+
+/** Allows the host to present resumed reports in its own navigation destination. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun BackroadStatusPendingBulletinsScreen(
+    mapStyleUrl: String,
+    onDismiss: () -> Unit,
+    onOpenReport: ((String) -> Unit)?,
+    mapBuilder: @Composable (ComposerMapBinding) -> Unit,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -87,6 +99,7 @@ fun BackroadStatusPendingBulletinsScreen(
     var draftConflictTarget by remember { mutableStateOf<PendingSubmission?>(null) }
     var missingSnapshotMessage by remember { mutableStateOf<String?>(null) }
     var editingDraft by remember { mutableStateOf<String?>(null) } // roadId
+    val openReport: (String) -> Unit = onOpenReport ?: { roadId -> editingDraft = roadId }
 
     // No self-owned toolbar — the host supplies its own navigation chrome
     // (parity with iOS, which just sets `.navigationTitle` on the parent
@@ -118,7 +131,7 @@ fun BackroadStatusPendingBulletinsScreen(
                 when (item) {
                     is PendingItem.DraftItem -> DraftRow(
                         draft = item.draft,
-                        onTap = { editingDraft = item.draft.roadId },
+                        onTap = { openReport(item.draft.roadId) },
                         onDiscard = { discardDraftTarget = item.draft },
                     )
                     is PendingItem.SubmissionItem -> SubmissionRow(
@@ -149,7 +162,7 @@ fun BackroadStatusPendingBulletinsScreen(
                                 draftConflictTarget = target
                             } else {
                                 val ok = performEdit(target, queue, draftStore) { roadId ->
-                                    editingDraft = roadId
+                                    openReport(roadId)
                                 }
                                 if (ok == null) missingSnapshotMessage = "This submission could no longer be found."
                             }
@@ -219,7 +232,7 @@ fun BackroadStatusPendingBulletinsScreen(
                     // Explicit consent to clobber — drop the same-road draft first.
                     draftStore?.draft(forRoadId = target.pathId)?.let { draftStore.discard(id = it.id) }
                     val ok = performEdit(target, queue, draftStore) { roadId ->
-                        editingDraft = roadId
+                        openReport(roadId)
                     }
                     if (ok == null) missingSnapshotMessage = "This submission could no longer be found."
                 }) { Text("Replace draft", color = MaterialTheme.colorScheme.error) }

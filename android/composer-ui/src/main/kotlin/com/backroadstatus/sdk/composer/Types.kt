@@ -66,7 +66,14 @@ data class CreatedFeature(
  */
 data class DraftPhotoState(
     val id: String = UUID.randomUUID().toString(),
-    val data: ByteArray,
+    /**
+     * Image bytes for photos picked/captured in-session. Null when the
+     * row was seeded from an existing bulletin's photo in edit mode —
+     * the reference URL is the canonical source and we render it via
+     * AsyncImage. Edit-mode permits caption edits + removal but not
+     * re-upload of existing photos, so the bytes aren't needed.
+     */
+    val data: ByteArray?,
     val caption: String,
     val reference: String? = null,
     val uploadError: String? = null,

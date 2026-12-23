@@ -10,6 +10,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,10 +24,13 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AddCircleOutline
+import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.CalendarToday
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
@@ -52,6 +56,8 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -74,7 +80,10 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -82,16 +91,20 @@ import androidx.core.content.FileProvider
 import coil.compose.AsyncImage
 import com.backroadstatus.sdk.core.BackroadStatus
 import com.backroadstatus.sdk.core.BackroadStatusError
+import com.backroadstatus.sdk.core.Bulletin
+import com.backroadstatus.sdk.core.BulletinFeatureUpdate
 import com.backroadstatus.sdk.core.Condition
 import com.backroadstatus.sdk.core.ConditionRatingInput
 import com.backroadstatus.sdk.core.CreateBulletinInput
 import com.backroadstatus.sdk.core.FeatureUpdateInput
 import com.backroadstatus.sdk.core.PendingPhoto
+import com.backroadstatus.sdk.core.PhotoInput
 import com.backroadstatus.sdk.core.RoadConditionPoint
 import com.backroadstatus.sdk.core.RoadDetail
 import com.backroadstatus.sdk.core.RoadFeatureDetail
 import com.backroadstatus.sdk.core.SubmissionOutcome
 import com.backroadstatus.sdk.core.SubmissionQueue
+import com.backroadstatus.sdk.core.UpdateBulletinInput
 import com.backroadstatus.sdk.core.VehicleCategory
 import com.backroadstatus.sdk.core.VehicleInput
 import com.backroadstatus.sdk.core.friendlySubmitError
@@ -140,6 +153,15 @@ fun BackroadStatusReportScreen(
      * back as-is. Null for fresh-create flows.
      */
     onRevert: (() -> Unit)? = null,
+    /**
+     * Non-null when editing an already-submitted bulletin. Submits
+     * through `BackroadStatus.updateBulletin` (PUT) instead of the
+     * submission queue, suppresses drafting, and relabels Submit as
+     * Save. The composer seeds description, report date, vehicles,
+     * photos (reference-only), condition ratings, and feature updates
+     * from this bulletin.
+     */
+    editingBulletin: Bulletin? = null,
     onDismiss: () -> Unit,
     /**
      * Parent-driven dismiss request. Increment this (e.g., in a bottom
@@ -150,8 +172,11 @@ fun BackroadStatusReportScreen(
     dismissRequestTick: Int = 0,
     mapBuilder: @Composable (ComposerMapBinding) -> Unit,
 ) {
+    val isEditing = editingBulletin != null
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
 
     // --- State ---
     var currentRoadId by remember { mutableStateOf(roadId) }
@@ -205,13 +230,6 @@ fun BackroadStatusReportScreen(
             ((conditions.lastOrNull()?.step ?: startStep) + Composer.marginSteps) <= maxStepIndex
     }
 
-    val canSubmit: Boolean = run {
-        val captionsOk = photos.all { it.caption.length in Composer.captionRange }
-        val nothingInFlight = photos.none { it.isUploading }
-        description.length >= 8 && captionsOk && nothingInFlight && !busy &&
-            submittedId == null && queuedMessage == null
-    }
-
     val sliderMarkers: List<SliderMarker> = remember(
         hasGeometry, verifyMode, verifyValues, conditions.toList(), startStep, geometry.coordinates,
     ) {
@@ -245,6 +263,18 @@ fun BackroadStatusReportScreen(
     val queue = queueState.value
     val isNetworkAvailable by (queue?.isNetworkAvailable ?: kotlinx.coroutines.flow.MutableStateFlow(true)).collectAsState()
 
+    val canSubmit: Boolean = run {
+        val captionsOk = photos.all { it.caption.length in Composer.captionRange }
+        val nothingInFlight = photos.none { it.isUploading }
+        val base = description.length >= 8 && captionsOk && nothingInFlight && !busy &&
+            submittedId == null && queuedMessage == null
+        if (!isEditing) base
+        // Edit submits via direct PUT (no queue), so every photo must
+        // have a reference and we need an active network — there is no
+        // offline-queue fallback for edits.
+        else base && photos.all { it.reference != null } && isNetworkAvailable
+    }
+
     // --- DraftStore handle ---
     val draftStoreState = remember { mutableStateOf<DraftStore?>(null) }
     LaunchedEffect(Unit) { draftStoreState.value = DraftStore.shared(context) }
@@ -253,7 +283,11 @@ fun BackroadStatusReportScreen(
     // --- First load: apply draft for this road if one exists, then load road ---
     LaunchedEffect(currentRoadId, draftStore) {
         if (draftStore == null) return@LaunchedEffect
-        val existing = draftStore.draft(forRoadId = currentRoadId)
+        // Edit mode ignores on-disk drafts entirely — the composer is
+        // seeded from the bulletin below. Saving a fresh draft while
+        // editing would clobber any in-progress fresh-create for the
+        // same road, which users wouldn't expect.
+        val existing = if (isEditing) null else draftStore.draft(forRoadId = currentRoadId)
         if (existing != null && existing.hasMeaningfulContent()) {
             applyDraft(
                 draft = existing,
@@ -296,7 +330,9 @@ fun BackroadStatusReportScreen(
         // app kill between pick and save) now that we know what every
         // live draft references.
         draftStore.pruneOrphanPhotos(photos.map { it.id }.toSet())
-        draftActive = true
+        // In edit mode we don't want the save-debouncer to run; a draft
+        // wouldn't be meaningful because we never read it back.
+        draftActive = !isEditing
 
         loadFullRoad(
             context = context,
@@ -316,6 +352,54 @@ fun BackroadStatusReportScreen(
             },
             setRoadLoadError = { roadLoadError = it },
             setShowSignInPrompt = { showSignInPrompt = it },
+        )
+    }
+
+    // --- Edit-mode seeding ---
+    // Seeds scalar fields immediately so the UI shows the bulletin's
+    // values without waiting for the road load. Feature-update seeding
+    // keys on `discoveredFeatures` so that ids referenced by the
+    // bulletin's featureUpdates resolve once the road response lands.
+    var editSeededScalars by remember { mutableStateOf(false) }
+    LaunchedEffect(editingBulletin?.id) {
+        val b = editingBulletin ?: return@LaunchedEffect
+        if (editSeededScalars) return@LaunchedEffect
+        editSeededScalars = true
+        description = b.comment
+        reportDate = Date(b.bulletinDate)
+        vehicles.clear()
+        vehicles.addAll(b.vehicles.mapNotNull { v -> runCatching { VehicleCategory.valueOf(v.category) }.getOrNull() })
+        photos.clear()
+        photos.addAll(b.photos.map { p ->
+            DraftPhotoState(
+                id = UUID.randomUUID().toString(),
+                data = null,
+                caption = p.caption,
+                reference = p.reference,
+                isUploading = false,
+            )
+        })
+        // Any condition ratings the author recorded become the composer's
+        // Verify-mode baseline. We can't round-trip slider positions
+        // reliably (the original start/end step set is lost once ratings
+        // were built), so Edit opens in verify mode when the bulletin
+        // has any ratings — matching iOS behaviour.
+        if (b.conditionRatings.isNotEmpty()) {
+            verifyMode = true
+        }
+    }
+    LaunchedEffect(editingBulletin?.id, discoveredFeatures.size) {
+        val b = editingBulletin ?: return@LaunchedEffect
+        if (b.featureUpdates.isEmpty()) return@LaunchedEffect
+        // Need features available so .verified/.changed maps have ids
+        // to key off of. Wait until the road response has landed.
+        if (discoveredFeatures.isEmpty()) return@LaunchedEffect
+        seedFeatureUpdatesFromBulletin(
+            updates = b.featureUpdates,
+            featureStatuses = featureStatuses,
+            featureChangeTypes = featureChangeTypes,
+            featureChangeComments = featureChangeComments,
+            featureRemoved = featureRemoved,
         )
     }
 
@@ -378,9 +462,9 @@ fun BackroadStatusReportScreen(
         if (!isNetworkAvailable) return@LaunchedEffect
         for (i in photos.indices) {
             if (photos[i].isPendingUpload || photos[i].uploadError != null) {
+                val data = photos[i].data ?: continue
                 photos[i] = photos[i].copy(isUploading = true, uploadError = null)
                 val id = photos[i].id
-                val data = photos[i].data
                 scope.launch { uploadDraftPhoto(context, id, data, photos) }
             }
         }
@@ -498,9 +582,10 @@ fun BackroadStatusReportScreen(
         containerColor = MaterialTheme.colorScheme.surfaceVariant,
         topBar = {
             CenterAlignedTopAppBar(
-                title = { Text("Create report") },
+                title = { Text(if (isEditing) "Edit bulletin" else "Create report") },
                 colors = androidx.compose.material3.TopAppBarDefaults.centerAlignedTopAppBarColors(
                     containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                    titleContentColor = MaterialTheme.colorScheme.onSurface,
                 ),
                 navigationIcon = {
                     TextButton(
@@ -513,6 +598,33 @@ fun BackroadStatusReportScreen(
                         enabled = canSubmit,
                         onClick = {
                             scope.launch {
+                                if (isEditing && editingBulletin != null) {
+                                    submitEdit(
+                                        context = context,
+                                        bulletinId = editingBulletin.id,
+                                        verifyMode = verifyMode,
+                                        geometry = geometry,
+                                        verifyValues = verifyValues,
+                                        roadConditions = roadConditions,
+                                        conditions = conditions.toList(),
+                                        startStep = startStep,
+                                        photos = photos.toList(),
+                                        reportDate = reportDate,
+                                        description = description,
+                                        vehicles = vehicles.toList(),
+                                        discoveredFeatures = discoveredFeatures.toList(),
+                                        featureStatuses = featureStatuses.toMap(),
+                                        featureChangeTypes = featureChangeTypes.toMap(),
+                                        featureChangeComments = featureChangeComments.toMap(),
+                                        featureRemoved = featureRemoved.toMap(),
+                                        createdFeatures = createdFeatures.toList(),
+                                        setBusy = { busy = it },
+                                        setError = { errorMessage = it },
+                                        setSubmittedId = { submittedId = it },
+                                        onDone = { onDismiss() },
+                                    )
+                                    return@launch
+                                }
                                 submit(
                                     context = context,
                                     verifyMode = verifyMode,
@@ -558,7 +670,14 @@ fun BackroadStatusReportScreen(
                                 )
                             }
                         },
-                    ) { Text(if (busy) "Submitting…" else "Submit") }
+                    ) {
+                        Text(when {
+                            busy && isEditing -> "Saving…"
+                            busy -> "Submitting…"
+                            isEditing -> "Save"
+                            else -> "Submit"
+                        })
+                    }
                 },
             )
         },
@@ -567,6 +686,18 @@ fun BackroadStatusReportScreen(
                 modifier = Modifier
                     .padding(innerPadding)
                     .fillMaxSize()
+                    // Tap-outside-to-dismiss: Android doesn't provide
+                    // this at the platform level, so we clear focus on
+                    // any background tap. Children with their own
+                    // clickable/pointer handlers (buttons, text fields,
+                    // the map) consume the tap first, so this only
+                    // fires for genuinely empty areas of the form.
+                    .pointerInput(Unit) {
+                        detectTapGestures(onTap = {
+                            keyboardController?.hide()
+                            focusManager.clearFocus()
+                        })
+                    }
                     .verticalScroll(rememberScrollState()),
             ) {
                 if (!isNetworkAvailable) OfflineBanner()
@@ -603,7 +734,11 @@ fun BackroadStatusReportScreen(
                     errorMessage?.let { SubmitErrorCard(it) }
 
                     GroupedSection(header = "Road") {
-                        Text(if (roadNameState.isEmpty()) "Loading…" else roadNameState, style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            if (roadNameState.isEmpty()) "Loading…" else roadNameState,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
                     }
 
                     ConditionsSection(
@@ -831,7 +966,7 @@ fun BackroadStatusReportScreen(
 
     if (showSignInPrompt) {
         AlertDialog(
-            onDismissRequest = { showSignInPrompt = false; onDismiss() },
+            onDismissRequest = {},
             title = { Text("Sign in to continue") },
             text = { Text("You need to be signed in to view road details and submit a bulletin.") },
             confirmButton = {
@@ -979,6 +1114,8 @@ private fun ReportDatePicker(selectedDate: Date, onChange: (Date) -> Unit) {
     var showDialog by remember { mutableStateOf(false) }
     val formatted = java.text.DateFormat.getDateInstance(java.text.DateFormat.MEDIUM).format(selectedDate)
     TextButton(onClick = { showDialog = true }) {
+        Icon(Icons.Filled.CalendarToday, contentDescription = null, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.size(8.dp))
         Text(formatted, style = MaterialTheme.typography.bodyMedium)
     }
     if (showDialog) {
@@ -1085,13 +1222,24 @@ private fun ConditionsSection(
 }
 
 @Composable
+private fun SelectorButton(label: String, enabled: Boolean, onClick: () -> Unit) {
+    OutlinedButton(enabled = enabled, onClick = onClick) {
+        Text(label)
+        Spacer(Modifier.size(4.dp))
+        Icon(Icons.Filled.ArrowDropDown, contentDescription = null, modifier = Modifier.size(20.dp))
+    }
+}
+
+@Composable
 private fun ConditionDropdown(canAddMore: Boolean, lastCondition: Condition?, onPick: (Condition) -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     val pickable = Condition.userPickable.filter { it != lastCondition }
     Box {
-        TextButton(enabled = canAddMore && pickable.isNotEmpty(), onClick = { expanded = true }) {
-            Text(if (canAddMore) "Add condition" else "Can't add more")
-        }
+        SelectorButton(
+            label = if (canAddMore) "Add condition" else "Can't add more",
+            enabled = canAddMore && pickable.isNotEmpty(),
+            onClick = { expanded = true },
+        )
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             for (c in pickable) {
                 DropdownMenuItem(
@@ -1135,9 +1283,11 @@ private fun VehiclesSection(
     ) {
         var expanded by remember { mutableStateOf(false) }
         Box {
-            TextButton(enabled = canAdd, onClick = { expanded = true }) {
-                Text(if (canAdd) "Add mode" else "Can't add more")
-            }
+            SelectorButton(
+                label = if (canAdd) "Add mode" else "Can't add more",
+                enabled = canAdd,
+                onClick = { expanded = true },
+            )
             DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
                 for (v in pickable) {
                     DropdownMenuItem(text = { Text(v.displayName) }, onClick = { expanded = false; onAdd(v) })
@@ -1248,6 +1398,7 @@ private fun DiscoveredFeatureRow(
                 Text(
                     feature.displayName,
                     style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -1263,10 +1414,12 @@ private fun DiscoveredFeatureRow(
             }
             // Status picker.
             var expanded by remember { mutableStateOf(false) }
-            TextButton(enabled = !isManaged, onClick = { expanded = true }) { Text(status.displayName) }
-            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                for (s in FeatureStatus.entries) {
-                    DropdownMenuItem(text = { Text(s.displayName) }, onClick = { expanded = false; featureStatuses[feature.id] = s })
+            Box {
+                SelectorButton(label = status.displayName, enabled = !isManaged, onClick = { expanded = true })
+                DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                    for (s in FeatureStatus.entries) {
+                        DropdownMenuItem(text = { Text(s.displayName) }, onClick = { expanded = false; featureStatuses[feature.id] = s })
+                    }
                 }
             }
         }
@@ -1288,15 +1441,14 @@ private fun DiscoveredFeatureRow(
                     }
                 }
             }
-            TextField(
+            OutlinedTextField(
                 value = featureChangeComments[feature.id].orEmpty(),
                 onValueChange = { new -> featureChangeComments[feature.id] = if (new.length > 200) new.take(200) else new },
-                placeholder = { Text("Comment (optional)") },
+                label = { Text("Comment (optional)") },
                 enabled = !removed,
                 modifier = Modifier.fillMaxWidth(),
                 minLines = 2,
                 maxLines = 4,
-                colors = borderlessTextFieldColors(),
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("No longer present", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
@@ -1319,6 +1471,7 @@ private fun CreatedFeatureRow(feature: CreatedFeature, geometry: RoadGeometry, o
                 Text(
                     feature.type.displayName,
                     style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -1364,13 +1517,23 @@ private fun PhotosSection(
             Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Box(modifier = Modifier.fillMaxWidth().heightIn(max = 240.dp)) {
                     AsyncImage(
-                        model = photo.data,
+                        // In edit mode a seeded photo has null bytes;
+                        // fall back to the server reference so the user
+                        // can see what they're editing. Coil accepts
+                        // both ByteArray and URL strings as model.
+                        model = photo.data ?: photo.reference,
                         contentDescription = null,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    // Dark scrim behind the delete icon so it reads
+                    // against both bright photos (light mode has a
+                    // white-on-white problem otherwise) and dark ones.
                     IconButton(
                         onClick = { onRemove(photo) },
-                        modifier = Modifier.align(Alignment.TopEnd).padding(6.dp),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(6.dp)
+                            .background(Color.Black.copy(alpha = 0.55f), CircleShape),
                     ) { Icon(Icons.Filled.Delete, contentDescription = "Remove photo", tint = Color.White) }
                 }
                 val statusText: Pair<String, Color> = when {
@@ -1380,7 +1543,12 @@ private fun PhotosSection(
                     else -> "Will upload when online" to Color(0xFFEF6C00)
                 }
                 Text(statusText.first, style = MaterialTheme.typography.bodySmall, color = statusText.second)
-                TextField(
+                // OutlinedTextField (not borderless TextField) because
+                // the parent GroupedSection renders on surfaceContainerHighest
+                // — in light mode that's near-white, and a borderless
+                // field was invisible against it. The outline gives the
+                // field a visible boundary in both themes.
+                OutlinedTextField(
                     value = photo.caption,
                     onValueChange = { new ->
                         val capped = if (new.length > Composer.captionRange.last) new.take(Composer.captionRange.last) else new
@@ -1390,7 +1558,6 @@ private fun PhotosSection(
                     modifier = Modifier.fillMaxWidth(),
                     minLines = 2,
                     maxLines = 4,
-                    colors = borderlessTextFieldColors(),
                 )
                 Text(
                     "${photo.caption.length} / ${Composer.captionRange.last}",
@@ -1766,6 +1933,108 @@ private suspend fun uploadDraftPhoto(
 }
 
 @Suppress("LongParameterList")
+private suspend fun submitEdit(
+    context: Context,
+    bulletinId: String,
+    verifyMode: Boolean,
+    geometry: RoadGeometry,
+    verifyValues: List<Float>,
+    roadConditions: List<RoadConditionPoint>,
+    conditions: List<ConditionEntry>,
+    startStep: Float,
+    photos: List<DraftPhotoState>,
+    reportDate: Date,
+    description: String,
+    vehicles: List<VehicleCategory>,
+    discoveredFeatures: List<RoadFeatureDetail>,
+    featureStatuses: Map<String, FeatureStatus>,
+    featureChangeTypes: Map<String, String>,
+    featureChangeComments: Map<String, String>,
+    featureRemoved: Map<String, Boolean>,
+    createdFeatures: List<CreatedFeature>,
+    setBusy: (Boolean) -> Unit,
+    setError: (String?) -> Unit,
+    setSubmittedId: (String) -> Unit,
+    onDone: () -> Unit,
+) {
+    setBusy(true)
+    setError(null)
+    try {
+        val ratings = if (verifyMode)
+            buildVerifiedConditionRatings(geometry, verifyValues, roadConditions)
+        else
+            buildConditionRatings(geometry, conditions, startStep)
+
+        // Edit skips the queue — every photo must already have a
+        // reference by this point (canSubmit enforces it).
+        val photoInputs = photos.mapNotNull { p ->
+            val cap = p.caption.trim()
+            val ref = p.reference
+            if (cap.isEmpty() || ref == null) null
+            else PhotoInput(reference = ref, caption = cap)
+        }
+
+        val input = UpdateBulletinInput(
+            reportDate = reportDate,
+            description = description,
+            photos = photoInputs,
+            conditionRatings = ratings,
+            vehicles = vehicles.map { VehicleInput(category = it.wire) },
+            featureUpdates = buildFeatureUpdates(
+                discoveredFeatures, featureStatuses, featureChangeTypes,
+                featureChangeComments, featureRemoved, createdFeatures,
+            ),
+        )
+        val updated = BackroadStatus.shared.updateBulletin(context, bulletinId, input)
+        setSubmittedId(updated.id)
+        delay(900)
+        onDone()
+    } catch (t: Throwable) {
+        Log.i("Composer", "Edit submit failed: ${t.message}")
+        setError(friendlySubmitError(t))
+    } finally {
+        setBusy(false)
+    }
+}
+
+/**
+ * Round-trips the bulletin's recorded feature-update rows into the
+ * composer's live maps. Server rows are shaped as:
+ *  - `created = true` → the author added a brand-new feature
+ *  - `removed = true` → marked an existing feature as gone
+ *  - `finalType != previousType` or `comment != null` → changed
+ *  - otherwise → plain Verified check-in
+ */
+private fun seedFeatureUpdatesFromBulletin(
+    updates: List<BulletinFeatureUpdate>,
+    featureStatuses: androidx.compose.runtime.snapshots.SnapshotStateMap<String, FeatureStatus>,
+    featureChangeTypes: androidx.compose.runtime.snapshots.SnapshotStateMap<String, String>,
+    featureChangeComments: androidx.compose.runtime.snapshots.SnapshotStateMap<String, String>,
+    featureRemoved: androidx.compose.runtime.snapshots.SnapshotStateMap<String, Boolean>,
+) {
+    for (u in updates) {
+        if (u.created) {
+            val fid = u.featureId ?: continue
+            featureStatuses[fid] = FeatureStatus.verified
+            continue
+        }
+        val fid = u.featureId ?: continue
+        val hasComment = !u.comment.isNullOrEmpty()
+        val typeChanged = u.previousType != null && u.finalType != u.previousType
+        if (u.removed || typeChanged || hasComment) {
+            featureStatuses[fid] = FeatureStatus.changed
+            when {
+                u.removed -> featureRemoved[fid] = true
+                typeChanged -> featureChangeTypes[fid] = u.finalType
+            }
+            if (hasComment) featureChangeComments[fid] = u.comment!!
+        } else {
+            featureStatuses[fid] = FeatureStatus.verified
+        }
+    }
+}
+
+@Suppress("LongParameterList")
 private suspend fun submit(
     context: Context,
     verifyMode: Boolean,
@@ -1805,8 +2074,9 @@ private suspend fun submit(
 
         val pending = photos.mapNotNull { p ->
             val cap = p.caption.trim()
-            if (cap.isEmpty()) null
-            else PendingPhoto(id = p.id, data = p.data, caption = cap, reference = p.reference)
+            val bytes = p.data
+            if (cap.isEmpty() || bytes == null) null
+            else PendingPhoto(id = p.id, data = bytes, caption = cap, reference = p.reference)
         }
 
         val input = CreateBulletinInput(
