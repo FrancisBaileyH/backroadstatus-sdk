@@ -31,6 +31,14 @@ struct ReportComposerView<Map: View>: View {
     /// entry back as-is. Nil for fresh-create flows.
     let onRevert: (() -> Void)?
 
+    /// Non-nil when editing an already-submitted bulletin (vs a queued /
+    /// drafted one). In this mode the composer seeds from the bulletin,
+    /// skips draft persistence, and Submit PUTs directly through the
+    /// SDK — no submission queue, online-only.
+    let editingBulletin: Bulletin?
+
+    private var isEditing: Bool { editingBulletin != nil }
+
     @Environment(\.dismiss) private var dismiss
 
     /// True while the "Sign in to continue" alert is visible. Set when the
@@ -136,13 +144,15 @@ struct ReportComposerView<Map: View>: View {
         roadId: String,
         mapStyleURL: URL,
         onRevert: (() -> Void)? = nil,
+        editing: Bulletin? = nil,
         @ViewBuilder mapBuilder: @escaping (ComposerMapBinding) -> Map
     ) {
         _roadId = State(initialValue: roadId)
         self.mapStyleURL = mapStyleURL
         self.onRevert = onRevert
+        self.editingBulletin = editing
         self.mapBuilder = mapBuilder
-        _roadName = State(initialValue: "")
+        _roadName = State(initialValue: editing?.pathName ?? "")
         // Geometry starts empty. `loadFullRoad()` populates it from
         // `GeometryStore` (pre-downloaded with the offline pack) on cache
         // hit, then background-refreshes from the live API.
@@ -276,6 +286,9 @@ struct ReportComposerView<Map: View>: View {
         mergeFeatures(detail.features)
         roadConditions = detail.conditions
         cachedRoadDetail = detail
+        // Edit-mode: resolve the bulletin's rating points into step
+        // indices now that geometry is available.
+        seedConditionsFromBulletinIfNeeded()
     }
 
     /// Union-by-id merge of newly-discovered features with whatever we already
@@ -317,12 +330,30 @@ struct ReportComposerView<Map: View>: View {
         // same bytes.
         let captionsOk = photos.allSatisfy { Composer.captionRange.contains($0.caption.count) }
         let nothingInFlight = photos.allSatisfy { !$0.isUploading }
+        // Edit mode: PUT is online-only and the body must carry a
+        // reference per photo, so hold Submit until every row is
+        // uploaded AND the network is up.
+        if isEditing {
+            guard submissionQueue.isNetworkAvailable else { return false }
+            let allReferenced = photos.allSatisfy { $0.reference != nil }
+            return description.count >= 8
+                && captionsOk
+                && nothingInFlight
+                && allReferenced
+                && !busy
+                && submittedId == nil
+        }
         return description.count >= 8
             && captionsOk
             && nothingInFlight
             && !busy
             && submittedId == nil
             && queuedMessage == nil
+    }
+
+    private var submitButtonLabel: String {
+        if busy { return isEditing ? "Saving…" : "Submitting…" }
+        return isEditing ? "Save" : "Submit"
     }
 
     // maxPhotos lives on `Composer` below — see comment above.
@@ -346,14 +377,14 @@ struct ReportComposerView<Map: View>: View {
     var body: some View {
         NavigationStack {
             composerContent
-            .navigationTitle("Create report")
+            .navigationTitle(isEditing ? "Edit bulletin" : "Create report")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { handleCancelTap() }.disabled(busy)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(busy ? "Submitting…" : "Submit") {
+                    Button(submitButtonLabel) {
                         Task { await submit() }
                     }
                     .disabled(!canSubmit)
@@ -845,6 +876,24 @@ struct ReportComposerView<Map: View>: View {
                     img
                         .resizable()
                         .scaledToFit()
+                } else if let ref = photo.wrappedValue.reference, let url = URL(string: ref) {
+                    // Edit-mode row: no local bytes, preview from the
+                    // uploaded photo's reference URL.
+                    AsyncImage(url: url) { phase in
+                        switch phase {
+                        case .success(let img): img.resizable().scaledToFit()
+                        case .failure:
+                            Rectangle().fill(Color(uiColor: .systemGray5))
+                                .frame(height: 120)
+                                .overlay(Image(systemName: "photo").foregroundStyle(.secondary))
+                        case .empty:
+                            Rectangle().fill(Color(uiColor: .systemGray5))
+                                .frame(height: 120)
+                                .overlay(ProgressView())
+                        @unknown default:
+                            EmptyView()
+                        }
+                    }
                 } else {
                     Rectangle().fill(Color(uiColor: .systemGray5))
                         .frame(height: 120)
@@ -989,10 +1038,11 @@ struct ReportComposerView<Map: View>: View {
     private func reuploadPendingPhotosIfOnline() {
         guard submissionQueue.isNetworkAvailable else { return }
         for idx in photos.indices where photos[idx].isPendingUpload || photos[idx].uploadError != nil {
+            // Edit-mode rows carry no local bytes — nothing to retry.
+            guard let data = photos[idx].data else { continue }
             photos[idx].isUploading = true
             photos[idx].uploadError = nil
             let id = photos[idx].id
-            let data = photos[idx].data
             Task { await upload(draftId: id, data: data) }
         }
     }
@@ -1128,6 +1178,12 @@ struct ReportComposerView<Map: View>: View {
         if let onRevert {
             onRevert()
             discardDraft()
+            dismiss()
+            return
+        }
+        // Edit mode: in-session changes are memory-only. Dismiss with no
+        // save-for-later prompt — the only commit path is Submit.
+        if isEditing {
             dismiss()
             return
         }
@@ -1517,6 +1573,14 @@ struct ReportComposerView<Map: View>: View {
     /// list and are the user's to resume or discard independently.
     @MainActor
     private func loadDraftIfAny() {
+        // Edit mode never touches the draft store: state is seeded from
+        // the server bulletin and Submit writes back through
+        // updateBulletin directly. Autosaving would silently persist
+        // partial edits that bleed into a later create-flow open.
+        if isEditing {
+            seedFromEditingBulletin()
+            return
+        }
         if let draft = draftStore.draft(forRoadId: roadId) {
             applyDraft(draft)
         } else {
@@ -1526,6 +1590,125 @@ struct ReportComposerView<Map: View>: View {
         // between pick and save left orphan files, or a discard elsewhere
         // dropped a photo this slot never referenced).
         draftStore.pruneOrphanPhotos(extraKeep: Set(photos.map(\.id)))
+    }
+
+    /// Seeds composer state from the bulletin being edited. Geometry-free
+    /// fields (description, date, vehicles, photos) land immediately;
+    /// condition ratings depend on mapping each rating point back into a
+    /// step index and get seeded once the road load completes — see
+    /// `applyRoadDetail`.
+    @MainActor
+    private func seedFromEditingBulletin() {
+        guard let b = editingBulletin else { return }
+        description = b.comment
+        reportDate = Date(timeIntervalSince1970: TimeInterval(b.bulletinDate) / 1000)
+        vehicles = b.vehicles.compactMap { VehicleCategory(rawValue: $0.category) }
+        photos = b.photos.map { p in
+            DraftPhotoState(
+                id: UUID(),
+                data: nil,
+                caption: p.caption,
+                reference: p.reference,
+                uploadError: nil,
+                isUploading: false
+            )
+        }
+        seedFeatureUpdatesFromBulletin(b.featureUpdates)
+    }
+
+    /// Translates the bulletin's `featureUpdates` back into the composer's
+    /// per-feature state dictionaries so the user sees prior edits
+    /// pre-selected. Submit then reserialises these via
+    /// `buildFeatureUpdates()` — round-trip-safe for the three cases
+    /// (created / removed / changed) the server tracks.
+    @MainActor
+    private func seedFeatureUpdatesFromBulletin(_ updates: [BulletinFeatureUpdate]) {
+        for u in updates {
+            if u.created {
+                // A `created: true` report that the server accepted now
+                // lives on the road as a real PathFeature — so it also
+                // shows up in `discoveredFeatures`. Mirroring the web
+                // composer, mark it Verified there rather than re-adding
+                // it to `createdFeatures`: the user already created it in
+                // the original submission, and `buildFeatureUpdates()`
+                // will skip verified rows (same type, no changes).
+                // A nil `featureId` on a `created` entry means the live
+                // feature has since been deleted — nothing to verify,
+                // so we drop the row entirely.
+                if let fid = u.featureId {
+                    featureStatuses[fid] = .verified
+                }
+            } else if let fid = u.featureId {
+                // Existing feature. Distinguish "actually changed" from
+                // "verified" (the same shape `buildFeatureUpdates` emits
+                // for a Verified row: removed=false, finalType==previousType,
+                // no comment). Treating a verified row as Changed would
+                // misreport the user's intent on the next Save.
+                let hasComment = !(u.comment?.isEmpty ?? true)
+                let typeChanged = u.finalType != u.previousType
+                if u.removed || typeChanged || hasComment {
+                    featureStatuses[fid] = .changed
+                    if u.removed {
+                        featureRemoved[fid] = true
+                    } else if typeChanged {
+                        featureChangeTypes[fid] = u.finalType
+                    }
+                    if hasComment, let c = u.comment {
+                        featureChangeComments[fid] = c
+                    }
+                } else {
+                    featureStatuses[fid] = .verified
+                }
+            }
+            // `featureId == nil && created == false` means the targeted
+            // feature was deleted server-side after the report. We can't
+            // represent "edit a non-existent feature" in the composer —
+            // dropping from the seed is fine; `buildFeatureUpdates` won't
+            // re-emit them, so Save quietly cleans them up.
+        }
+    }
+
+    /// Edit-mode-only: map each `BulletinConditionRating`'s `point` back
+    /// to the nearest step index in `geometry.coordinates` and populate
+    /// the slider state. Idempotent — only runs the first time geometry
+    /// becomes available and the slider is still at defaults.
+    @MainActor
+    private func seedConditionsFromBulletinIfNeeded() {
+        guard isEditing, conditions.isEmpty, startStep == 0,
+              let b = editingBulletin, !b.conditionRatings.isEmpty, hasGeometry else { return }
+
+        func nearestIndex(to point: [Double]) -> Int? {
+            guard point.count >= 2 else { return nil }
+            let lon = point[0]
+            let lat = point[1]
+            var bestIdx: Int?
+            var bestDist = Double.infinity
+            for (i, c) in geometry.coordinates.enumerated() where c.count >= 2 {
+                let dx = c[0] - lon
+                let dy = c[1] - lat
+                let d = dx * dx + dy * dy
+                if d < bestDist { bestDist = d; bestIdx = i }
+            }
+            return bestIdx
+        }
+
+        var ratings = b.conditionRatings
+        // A leading UNKNOWN rating encodes "the user started past coord 0."
+        // Lift it out into `startStep` so the slider renders it the same
+        // way `buildConditionRatings` would serialize on submit.
+        if let first = ratings.first, first.condition == Condition.unknown.rawValue,
+           let idx = nearestIndex(to: first.point), idx > 0 {
+            startStep = CGFloat(idx)
+            ratings.removeFirst()
+        }
+        var newConditions: [ConditionEntry] = []
+        for r in ratings {
+            guard let cond = Condition(rawValue: r.condition),
+                  let idx = nearestIndex(to: r.point) else { continue }
+            newConditions.append(ConditionEntry(condition: cond, step: CGFloat(idx)))
+        }
+        conditions = newConditions
+        sliderValues = [startStep] + newConditions.map(\.step)
     }
 
     /// Applies a draft that matches the current `roadId` into composer state.
@@ -1587,13 +1770,11 @@ struct ReportComposerView<Map: View>: View {
 
     private func scheduleDraftSave() {
         guard draftActive else { return }
-        // In edit-of-pending-submission mode, the composer's rule is
-        // "only Submit updates the pending bulletin." Autosaving would
-        // silently commit partial edits to DraftStore, so if the app were
-        // killed mid-edit the user would resume with half-made changes
-        // they never meant to persist. Keep the in-session draft purely
-        // in memory until Submit (or Cancel = revert).
-        guard onRevert == nil else { return }
+        // Edit flows (pending-submission via `onRevert`, published via
+        // `isEditing`) don't persist to the draft store — only Submit
+        // commits changes. Autosaving would silently persist partial
+        // edits the user never confirmed.
+        guard onRevert == nil, !isEditing else { return }
         pendingDraftSave?.cancel()
         let snapshot = buildDraftSnapshot()
         let work = DispatchWorkItem {
@@ -1612,15 +1793,20 @@ struct ReportComposerView<Map: View>: View {
         errorMessage = nil
         defer { busy = false }
 
+        if isEditing {
+            await submitEdit()
+            return
+        }
+
         let ratings = verifyMode ? buildVerifiedConditionRatings() : buildConditionRatings()
         // Hand each photo to the queue with whatever we know about it:
-        // the bytes are always present; a `reference` is set iff the eager
-        // upload already succeeded. The queue uploads any remaining bytes
-        // before calling createBulletin.
+        // the bytes are always present (create mode); a `reference` is
+        // set iff the eager upload already succeeded. The queue uploads
+        // any remaining bytes before calling createBulletin.
         let pendingPhotos: [PendingPhoto] = photos.compactMap { p in
             let caption = p.caption.trimmingCharacters(in: .whitespaces)
-            guard !caption.isEmpty else { return nil }
-            return PendingPhoto(id: p.id, data: p.data, caption: caption, reference: p.reference)
+            guard !caption.isEmpty, let data = p.data else { return nil }
+            return PendingPhoto(id: p.id, data: data, caption: caption, reference: p.reference)
         }
         let input = CreateBulletinInput(
             pathId: roadId,
@@ -1660,6 +1846,52 @@ struct ReportComposerView<Map: View>: View {
             dismiss()
         } catch {
             BackroadStatusLog.composer.error("Submit failed non-retryable: \(error.localizedDescription, privacy: .public)")
+            errorMessage = friendlySubmitError(error)
+        }
+    }
+
+    /// Edit-mode submit: build the same `CreateBulletinInput` the create
+    /// path uses and PUT it directly through the SDK. Bypasses the
+    /// submission queue and draft cleanup — edits are online-only and
+    /// the server enforces the 7-day edit window.
+    @MainActor
+    private func submitEdit() async {
+        guard let bulletin = editingBulletin else { return }
+        // A new photo still uploading can't be referenced in the PUT
+        // body yet; wait for it (`canSubmit` already blocks, this is a
+        // belt-and-suspenders guard for the race).
+        if photos.contains(where: { $0.reference == nil && $0.data != nil }) {
+            errorMessage = "A photo is still uploading. Wait for it to finish, then try again."
+            return
+        }
+        let ratings = verifyMode ? buildVerifiedConditionRatings() : buildConditionRatings()
+        let photoInputs: [PhotoInput] = photos.compactMap { p in
+            let caption = p.caption.trimmingCharacters(in: .whitespaces)
+            guard !caption.isEmpty, let reference = p.reference else { return nil }
+            return PhotoInput(reference: reference, caption: caption)
+        }
+        // pathId is "create-only" per the API docs; CreateBulletinInput
+        // requires it as a non-optional, so we pass the bulletin's
+        // existing path — the server ignores it on PUT.
+        // clientSubmissionId is likewise moot on PUT (no server-side
+        // dedupe) but required by the struct, so pass a fresh UUID.
+        let input = CreateBulletinInput(
+            pathId: roadId,
+            reportDate: reportDate,
+            description: description,
+            photos: photoInputs,
+            conditionRatings: ratings,
+            vehicles: vehicles.map { VehicleInput(category: $0.rawValue) },
+            featureUpdates: buildFeatureUpdates(),
+            clientSubmissionId: clientSubmissionId
+        )
+        do {
+            _ = try await BackroadStatus.shared.updateBulletin(id: bulletin.id, input: input)
+            submittedId = bulletin.id
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            dismiss()
+        } catch {
+            BackroadStatusLog.composer.error("Edit submit failed: \(error.localizedDescription, privacy: .public)")
             errorMessage = friendlySubmitError(error)
         }
     }
@@ -1968,7 +2200,10 @@ struct ConditionEntry: Identifiable, Equatable, Codable {
 
 struct DraftPhotoState: Identifiable {
     let id: UUID
-    let data: Data
+    /// Local image bytes. Nil for photos seeded from an existing bulletin
+    /// (edit mode) — those render from `reference` via AsyncImage and
+    /// never need re-upload. Create-mode rows always carry bytes.
+    let data: Data?
     var caption: String
     var reference: String?
     var uploadError: String?
@@ -1979,7 +2214,7 @@ struct DraftPhotoState: Identifiable {
     /// queue will pick it up on Submit.
     var isUploading: Bool
 
-    init(id: UUID = UUID(), data: Data, caption: String, reference: String? = nil, uploadError: String? = nil, isUploading: Bool = false) {
+    init(id: UUID = UUID(), data: Data?, caption: String, reference: String? = nil, uploadError: String? = nil, isUploading: Bool = false) {
         self.id = id
         self.data = data
         self.caption = caption
@@ -1990,15 +2225,17 @@ struct DraftPhotoState: Identifiable {
 
     /// Photo has no server reference yet AND we aren't actively uploading
     /// — it's waiting for the submission queue (or a retry of a failed
-    /// eager upload) to carry it the rest of the way.
+    /// eager upload) to carry it the rest of the way. Edit-mode rows
+    /// (reference present, no local bytes) are never pending.
     var isPendingUpload: Bool {
-        reference == nil && uploadError == nil && !isUploading
+        data != nil && reference == nil && uploadError == nil && !isUploading
     }
 
-    /// Returns a decoded SwiftUI `Image` for preview; nil if the bytes can't
-    /// be turned into a `UIImage`.
+    /// SwiftUI `Image` for preview when local bytes are present. Nil for
+    /// edit-mode rows or when bytes can't be decoded — the caller falls
+    /// back to AsyncImage against `reference`.
     var previewImage: Image? {
-        guard let uiImage = UIImage(data: data) else { return nil }
+        guard let data, let uiImage = UIImage(data: data) else { return nil }
         return Image(uiImage: uiImage)
     }
 }

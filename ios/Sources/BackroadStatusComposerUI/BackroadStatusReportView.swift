@@ -1,4 +1,5 @@
 import SwiftUI
+import BackroadStatusCore
 import BackroadStatusMapKit
 
 /// Drop-in composer for reporting a road's condition. Present this when
@@ -24,16 +25,24 @@ public struct BackroadStatusReportView<Map: View>: View {
     let mapStyleURL: URL
     let mapBuilder: (ComposerMapBinding) -> Map
     let onRevert: (() -> Void)?
+    /// Non-nil when the composer is being used to edit a previously
+    /// submitted bulletin. The composer seeds its state from the bulletin
+    /// and Submit calls `BackroadStatus.updateBulletin(...)` directly
+    /// instead of going through the submission queue. Edits are
+    /// online-only; the server enforces the 7-day edit window.
+    let editing: Bulletin?
 
     public init(
         roadId: String,
         mapStyleURL: URL,
         onRevert: (() -> Void)? = nil,
+        editing: Bulletin? = nil,
         @ViewBuilder map mapBuilder: @escaping (ComposerMapBinding) -> Map
     ) {
         self.roadId = roadId
         self.mapStyleURL = mapStyleURL
         self.onRevert = onRevert
+        self.editing = editing
         self.mapBuilder = mapBuilder
     }
 
@@ -42,6 +51,7 @@ public struct BackroadStatusReportView<Map: View>: View {
             roadId: roadId,
             mapStyleURL: mapStyleURL,
             onRevert: onRevert,
+            editing: editing,
             mapBuilder: mapBuilder
         )
     }

@@ -21,7 +21,7 @@ public final class BackroadStatus {
         }
     }
 
-    public static let defaultScopes = ["bulletins:read", "bulletins:write", "profile:read"]
+    public static let defaultScopes = ["bulletins:read", "bulletins:write", "profile:read", "content:read", "content:write"]
 
     /// Testing-only knob: when true, every API call throws immediately as if the
     /// network were unreachable. Useful for validating offline fallback paths
@@ -90,6 +90,20 @@ public final class BackroadStatus {
         auth.signOut()
     }
 
+    /// Push local mutations + pull server-side changes since the given cursor.
+    /// See USER_CONTENT_SYNC.md. All writes to user content flow through this.
+    public func syncContent(_ body: ContentSyncRequest) async throws -> ContentSyncResponse {
+        let config = try requireConfig()
+        return try await api.syncContent(tokenProvider: tokenProvider(config: config), issuer: config.issuer, body: body)
+    }
+
+    /// Full ContentItem (with feature geometry) by id. Used by detail views
+    /// when the cached row is stale or missing.
+    public func contentGeometry(id: String) async throws -> ContentItemDTO {
+        let config = try requireConfig()
+        return try await api.fetchContentGeometry(tokenProvider: tokenProvider(config: config), issuer: config.issuer, id: id)
+    }
+
     public func me() async throws -> MeResponse {
         let config = try requireConfig()
         return try await api.me(tokenProvider: tokenProvider(config: config), issuer: config.issuer)
@@ -106,6 +120,22 @@ public final class BackroadStatus {
     public func createBulletin(_ input: CreateBulletinInput) async throws -> Bulletin {
         let config = try requireConfig()
         return try await api.createBulletin(tokenProvider: tokenProvider(config: config), issuer: config.issuer, input: input)
+    }
+
+    /// Updates an existing bulletin by id. Online-only: callers should
+    /// gate presentation on `SubmissionQueue.shared.isNetworkAvailable`
+    /// and surface any thrown error inline — there is no retry queue for
+    /// edits. The server enforces ownership + the 7-day edit window.
+    public func updateBulletin(id: String, input: CreateBulletinInput) async throws -> Bulletin {
+        let config = try requireConfig()
+        return try await api.updateBulletin(tokenProvider: tokenProvider(config: config), issuer: config.issuer, id: id, input: input)
+    }
+
+    /// Deletes an existing bulletin by id. Online-only (no retry queue).
+    /// Server enforces ownership + the 48-hour delete window.
+    public func deleteBulletin(id: String) async throws {
+        let config = try requireConfig()
+        try await api.deleteBulletin(tokenProvider: tokenProvider(config: config), issuer: config.issuer, id: id)
     }
 
     /// Fetches full road geometry for a path. The composer uses this as the
@@ -389,6 +419,64 @@ public struct Bulletin: Decodable, Identifiable, Sendable {
     public let conditionRatings: [BulletinConditionRating]
     public let photos: [BulletinPhoto]
     public let vehicles: [BulletinVehicle]
+    /// Point features the user reported on this bulletin (new, removed,
+    /// or changed). Optional on the wire so older server versions that
+    /// don't yet return the field decode without failure.
+    public let featureUpdates: [BulletinFeatureUpdate]
+
+    private enum CodingKeys: String, CodingKey {
+        case id, pathId, pathName, comment, bulletinDate, lastModifiedDate, createdDate
+        case ownerId, ownerName, ownerVerified, replyCount, distanceMeters
+        case conditionRatings, photos, vehicles, featureUpdates
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.pathId = try c.decode(String.self, forKey: .pathId)
+        self.pathName = try c.decode(String.self, forKey: .pathName)
+        self.comment = try c.decode(String.self, forKey: .comment)
+        self.bulletinDate = try c.decode(Int64.self, forKey: .bulletinDate)
+        self.lastModifiedDate = try c.decode(Int64.self, forKey: .lastModifiedDate)
+        self.createdDate = try c.decode(Int64.self, forKey: .createdDate)
+        self.ownerId = try c.decode(String.self, forKey: .ownerId)
+        self.ownerName = try c.decode(String.self, forKey: .ownerName)
+        self.ownerVerified = try c.decodeIfPresent(Bool.self, forKey: .ownerVerified) ?? false
+        self.replyCount = try c.decode(Int64.self, forKey: .replyCount)
+        self.distanceMeters = try c.decodeIfPresent(Double.self, forKey: .distanceMeters)
+        self.conditionRatings = try c.decode([BulletinConditionRating].self, forKey: .conditionRatings)
+        self.photos = try c.decode([BulletinPhoto].self, forKey: .photos)
+        self.vehicles = try c.decode([BulletinVehicle].self, forKey: .vehicles)
+        self.featureUpdates = try c.decodeIfPresent([BulletinFeatureUpdate].self, forKey: .featureUpdates) ?? []
+    }
+}
+
+/// Point-feature report the user attached to a bulletin. Shape mirrors
+/// the server's `featureUpdates[]` response — see the Reading Bulletins
+/// docs. The three cases are:
+///   - `created == true`  → new feature at `position`; `finalType` is the
+///     type the user tagged, `previousType` echoes it.
+///   - `removed == true`  → the user reported `featureId` was gone;
+///     `previousType` is what was there, `finalType` echoes it.
+///   - both false         → the user reported `featureId` changed;
+///     `previousType → finalType`.
+public struct BulletinFeatureUpdate: Decodable, Sendable {
+    /// Live PathFeature id, or nil if the feature has since been deleted.
+    public let featureId: String?
+    /// PathFeatureType the feature was set to after this report.
+    public let finalType: String
+    /// PathFeatureType at the time the report was filed.
+    public let previousType: String
+    /// Feature description at report time, if any.
+    public let previousDescription: String?
+    /// `[longitude, latitude]` of the reported feature.
+    public let position: [Double]
+    /// Distance from road start to `position`, in metres. Nil only when
+    /// the parent road has been deleted since the bulletin was posted.
+    public let distanceMeters: Double?
+    public let comment: String?
+    public let removed: Bool
+    public let created: Bool
 }
 
 public struct BulletinPage: Decodable, Sendable {

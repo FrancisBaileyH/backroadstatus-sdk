@@ -65,6 +65,16 @@ final class APIClient {
         }
     }
 
+    func syncContent(tokenProvider: TokenProvider, issuer: URL, body: ContentSyncRequest) async throws -> ContentSyncResponse {
+        let url = integrationsV1(issuer: issuer).appendingPathComponent("content").appendingPathComponent("sync")
+        return try await post(url: url, tokenProvider: tokenProvider, body: body)
+    }
+
+    func fetchContentGeometry(tokenProvider: TokenProvider, issuer: URL, id: String) async throws -> ContentItemDTO {
+        let url = integrationsV1(issuer: issuer).appendingPathComponent("content").appendingPathComponent(id).appendingPathComponent("geometry")
+        return try await get(url: url, tokenProvider: tokenProvider)
+    }
+
     func me(tokenProvider: TokenProvider, issuer: URL) async throws -> MeResponse {
         let url = integrationsV1(issuer: issuer).appendingPathComponent("me")
         return try await get(url: url, tokenProvider: tokenProvider)
@@ -79,6 +89,29 @@ final class APIClient {
         let url = integrationsV1(issuer: issuer).appendingPathComponent("bulletins")
         BackroadStatusLog.api.notice("createBulletin POST \(url.absoluteString, privacy: .public) clientSubmissionId=\(input.clientSubmissionId, privacy: .public) pathId=\(input.pathId, privacy: .public)")
         return try await post(url: url, tokenProvider: tokenProvider, body: input)
+    }
+
+    /// PUT /bulletins/{id}. Caller must own the bulletin and be within the
+    /// server's 7-day edit window; the server returns 400/403 otherwise.
+    /// The `pathId` on `input` is set by the composer but ignored by the
+    /// update endpoint (per the public API docs — pathId is create-only).
+    func updateBulletin(tokenProvider: TokenProvider, issuer: URL, id: String, input: CreateBulletinInput) async throws -> Bulletin {
+        let url = integrationsV1(issuer: issuer).appendingPathComponent("bulletins").appendingPathComponent(id)
+        BackroadStatusLog.api.notice("updateBulletin PUT \(url.absoluteString, privacy: .public) bulletinId=\(id, privacy: .public)")
+        return try await put(url: url, tokenProvider: tokenProvider, body: input)
+    }
+
+    /// DELETE /bulletins/{id}. Server returns 204 on success; caller must
+    /// own the bulletin and be within the 48-hour delete window.
+    func deleteBulletin(tokenProvider: TokenProvider, issuer: URL, id: String) async throws {
+        let url = integrationsV1(issuer: issuer).appendingPathComponent("bulletins").appendingPathComponent(id)
+        BackroadStatusLog.api.notice("deleteBulletin DELETE \(url.absoluteString, privacy: .public) bulletinId=\(id, privacy: .public)")
+        try await sendNoBody(tokenProvider: tokenProvider) { token in
+            var req = URLRequest(url: url)
+            req.httpMethod = "DELETE"
+            self.applyCommonHeaders(&req, token: token)
+            return req
+        }
     }
 
     func road(tokenProvider: TokenProvider, issuer: URL, id: String) async throws -> RoadDetail {
@@ -187,6 +220,33 @@ final class APIClient {
             req.httpBody = data
             return req
         }
+    }
+
+    private func put<Body: Encodable, Response: Decodable>(url: URL, tokenProvider: TokenProvider, body: Body) async throws -> Response {
+        let data = try encoder.encode(body)
+        return try await send(tokenProvider: tokenProvider) { token in
+            var req = URLRequest(url: url)
+            req.httpMethod = "PUT"
+            self.applyCommonHeaders(&req, token: token)
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = data
+            return req
+        }
+    }
+
+    /// Runs a request that does not expect a JSON body back (e.g. DELETE
+    /// → 204). Reuses the same 401-refresh retry path as `send(...)`.
+    private func sendNoBody(
+        tokenProvider: TokenProvider,
+        makeRequest: @escaping (String) -> URLRequest
+    ) async throws {
+        let (data, http) = try await fetchWithAuthRetry(tokenProvider: tokenProvider, makeRequest: makeRequest)
+        guard (200..<300).contains(http.statusCode) else {
+            let body = String(data: data, encoding: .utf8) ?? "<non-UTF8 body>"
+            BackroadStatusLog.api.error("\(http.statusCode, privacy: .public) \(http.url?.absoluteString ?? "?", privacy: .public) — body: \(body.prefix(1000), privacy: .public)")
+            throw BackroadStatusError.apiError(status: http.statusCode, body: body)
+        }
+        BackroadStatusLog.api.notice("\(http.statusCode, privacy: .public) \(http.url?.absoluteString ?? "?", privacy: .public)")
     }
 
     private func applyCommonHeaders(_ req: inout URLRequest, token: String) {
