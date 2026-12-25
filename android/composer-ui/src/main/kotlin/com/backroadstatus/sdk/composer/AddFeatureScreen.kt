@@ -21,7 +21,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.TextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -66,7 +65,6 @@ fun AddFeatureScreen(
 
     var selectedType by remember { mutableStateOf<CreatableFeatureType?>(null) }
     var markerPosition by remember { mutableStateOf<List<Double>?>(null) }
-    var comment by remember { mutableStateOf("") }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
     val allPickerMarkers: List<PlacedFeatureMarker> = remember(selectedType, markerPosition, existingFeatures) {
@@ -104,12 +102,13 @@ fun AddFeatureScreen(
                         onClick = {
                             val type = selectedType ?: return@TextButton
                             val position = markerPosition ?: return@TextButton
-                            val trimmed = comment.trim()
+                            // Comment is now entered in the composer's
+                            // expanded accordion after save, not here.
                             onSave(
                                 CreatedFeature(
                                     type = type,
                                     position = position,
-                                    comment = trimmed.ifEmpty { null },
+                                    comment = null,
                                 ),
                             )
                         },
@@ -145,6 +144,13 @@ fun AddFeatureScreen(
                             mapDriver.attach(provider, pathId = pathId)
                             mapDriver.updateCoordinates(roadCoordinates, roadConditions)
                             mapDriver.updateCreatedFeatureMarkers(allPickerMarkers)
+
+                            // Match the main composer map — show the
+                            // native user-location puck so the user can
+                            // tell where they are while placing the
+                            // feature.
+                            provider.setUserLocationEnabled(true)
+
                             provider.onTap = { coord ->
                                 if (selectedType != null) {
                                     val snapped = nearestRoadCoord(roadCoordinates, coord.longitude, coord.latitude)
@@ -161,26 +167,6 @@ fun AddFeatureScreen(
                 else
                     "Tap the map to drop a marker. It snaps to the nearest point on the road.",
             )
-
-            // Comment.
-            SectionHeader("Comment (Optional)")
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp)
-                    .background(MaterialTheme.colorScheme.surfaceContainerHighest, RoundedCornerShape(10.dp)),
-            ) {
-                TextField(
-                    value = comment,
-                    onValueChange = { new -> comment = if (new.length > 200) new.take(200) else new },
-                    placeholder = { Text("Describe the feature…") },
-                    minLines = 2,
-                    maxLines = 4,
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = borderlessTextFieldColors(),
-                )
-            }
-            SectionFooter("Maximum 200 characters.")
 
             errorMessage?.let { msg ->
                 Spacer(Modifier.height(8.dp))

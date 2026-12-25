@@ -73,6 +73,12 @@ data class Draft(
      */
     val photos: List<DraftPhotoMeta> = emptyList(),
     /**
+     * Photos attached to individual features. Keys are discovered
+     * feature ids or created features' `id`. Bytes live in the same
+     * `DraftPhotos/<id>.jpg` sidecar as road-level photos.
+     */
+    val featurePhotos: Map<String, List<DraftPhotoMeta>> = emptyMap(),
+    /**
      * Snapshot of the road detail at the time the draft was last saved.
      * Lets the composer render the map and populate the condition slider
      * without hitting `/paths/{id}` — critical for offline resume where
@@ -125,13 +131,17 @@ class DraftStore internal constructor(
 
     /** Discards a single draft and its referenced photo bytes. */
     fun discard(id: String) {
-        val gonePhotos = _drafts.value.firstOrNull { it.id == id }?.photos?.map { it.id }.orEmpty()
+        val discarded = _drafts.value.firstOrNull { it.id == id }
+        val gonePhotos = (discarded?.photos.orEmpty().map { it.id } +
+            discarded?.featurePhotos?.values.orEmpty().flatten().map { it.id })
         fileFor(id).delete()
         _drafts.value = _drafts.value.filterNot { it.id == id }
         // Only remove photo bytes if no surviving draft still references
         // them — photo ids are draft-local today, but keep the check for
         // forward safety.
-        val stillReferenced = _drafts.value.flatMap { it.photos.map { p -> p.id } }.toSet()
+        val stillReferenced = _drafts.value.flatMap { d ->
+            d.photos.map { it.id } + d.featurePhotos.values.flatten().map { it.id }
+        }.toSet()
         for (pid in gonePhotos) if (pid !in stillReferenced) removePhoto(pid)
     }
 
@@ -171,7 +181,9 @@ class DraftStore internal constructor(
      */
     fun pruneOrphanPhotos(extraKeep: Set<String> = emptySet()) {
         val contents = photosDirectory.listFiles() ?: return
-        val referenced = _drafts.value.flatMap { it.photos.map { p -> p.id } }.toSet() + extraKeep
+        val referenced = _drafts.value.flatMap { d ->
+            d.photos.map { it.id } + d.featurePhotos.values.flatten().map { it.id }
+        }.toSet() + extraKeep
         for (f in contents) {
             val stem = f.nameWithoutExtension
             if (stem !in referenced) f.delete()

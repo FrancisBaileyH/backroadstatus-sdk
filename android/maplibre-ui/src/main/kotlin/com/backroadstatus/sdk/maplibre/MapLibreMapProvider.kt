@@ -50,6 +50,14 @@ class MapLibreMapProvider(
     private val mapLibreMap: MapLibreMap,
 ) : MapProvider {
 
+    /**
+     * The currently loaded MapLibre [Style], or `null` while a style
+     * load is in-flight. Exposed so host apps can install vendor-level
+     * extensions (contour layers, custom tile sources) from the
+     * `onStyleLoaded` callback without having to re-await the map view.
+     */
+    val mapLibreStyle: Style? get() = styleRef
+
     private var styleRef: Style? = null
     private var styleLoadedInternal = false
     private val annotationFeatures: MutableMap<String, AnnotationState> = linkedMapOf()

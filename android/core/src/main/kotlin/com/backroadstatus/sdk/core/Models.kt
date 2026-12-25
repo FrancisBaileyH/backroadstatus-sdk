@@ -271,6 +271,15 @@ data class FeatureUpdateInput(
      * forced to parse an empty array.
      */
     val photos: List<PhotoInput>? = null,
+    /**
+     * Composer-local routing key used by [SubmissionQueue] stage-2 to
+     * attach uploaded photos to the correct feature update. Never
+     * reaches the wire — [kotlinx.serialization.Transient] keeps it out
+     * of the JSON — but the queue snapshots it in a parallel array on
+     * disk so it survives an app relaunch mid-submission.
+     */
+    @kotlinx.serialization.Transient
+    val clientFeatureKey: String? = null,
 )
 
 /**

@@ -102,5 +102,22 @@ class GeometryStore private constructor(private val root: File) {
 
         /** Fast-path for already-initialized consumers. Returns null if not set up yet. */
         fun sharedOrNull(): GeometryStore? = instance
+
+        /**
+         * Synchronously initializes the singleton against the host app's
+         * `filesDir`. Call from [BackroadStatus.configure] so that
+         * [sharedOrNull] — and the cache-read path it feeds
+         * ([BackroadStatus.cachedRoad]) — is non-null as soon as the SDK
+         * is configured. Matches iOS, where `GeometryStore.shared` is an
+         * eager static singleton.
+         *
+         * Idempotent; a later [shared] call returns the same instance.
+         */
+        fun bootstrap(context: Context) {
+            if (instance != null) return
+            val base = File(context.applicationContext.filesDir, "BackroadStatus/geometry")
+            base.mkdirs()
+            instance = GeometryStore(base)
+        }
     }
 }

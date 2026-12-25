@@ -38,6 +38,11 @@ class BackroadStatus private constructor() {
     fun configure(context: Context, config: Config) {
         this.config = config
         auth.restore(context.applicationContext)
+        // Match iOS: eager-init the geometry singleton so the sync
+        // cachedRoad() path works as soon as the SDK is configured,
+        // instead of silently returning null until someone awaits
+        // GeometryStore.shared(context) explicitly.
+        GeometryStore.bootstrap(context)
     }
 
     suspend fun signIn(

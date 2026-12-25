@@ -7,10 +7,17 @@ import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -212,6 +219,27 @@ fun BackroadStatusReportScreen(
     val featureChangeComments = remember { mutableStateMapOf<String, String>() }
     val featureRemoved = remember { mutableStateMapOf<String, Boolean>() }
     val createdFeatures = remember { mutableStateListOf<CreatedFeature>() }
+    // Photos attached to individual features, keyed by discovered-feature
+    // id or created-feature `id`. Stored as a plain Map of
+    // SnapshotStateList so a nested add/remove inside a row triggers a
+    // recomposition of just that row's drawer.
+    val featurePhotos = remember {
+        mutableStateMapOf<String, androidx.compose.runtime.snapshots.SnapshotStateList<DraftPhotoState>>()
+    }
+    // Which feature's accordion drawer is open. Single-selection by
+    // design — picking any row collapses the previous one so the sheet
+    // stays scannable. `null` → everything is collapsed.
+    var expandedFeatureKey by remember { mutableStateOf<String?>(null) }
+    // Feature key currently driving the system photo picker. Set when
+    // a row's "Add Photos" button is tapped; the launcher reads this to
+    // decide which bucket the picked bytes land in.
+    var photoPickerFeatureKey by remember { mutableStateOf<String?>(null) }
+    // Discovered-feature ids that were user-created by the author of
+    // the bulletin currently being edited. These are rehydrated as
+    // [CreatedFeature] rows so the editor shows the user's original
+    // "New" authoring intent, and the live-feature duplicates get
+    // hidden from the discovered list to avoid showing both.
+    val editCreatedFeatureIds = remember { mutableStateMapOf<String, Boolean>() }
     var showAddFeatureSheet by remember { mutableStateOf(false) }
     var showConditionsInfo by remember { mutableStateOf(false) }
     val vehicles = remember { mutableStateListOf<VehicleCategory>() }
@@ -323,6 +351,7 @@ fun BackroadStatusReportScreen(
                 vehiclesOut = vehicles,
                 assignSliderValues = { sliderValues = it },
                 photosOut = photos,
+                featurePhotosOut = featurePhotos,
             )
         }
         // Drafts for other roads stay on disk untouched — they live in the
@@ -388,18 +417,25 @@ fun BackroadStatusReportScreen(
             verifyMode = true
         }
     }
+    var editFeaturesSeeded by remember { mutableStateOf(false) }
     LaunchedEffect(editingBulletin?.id, discoveredFeatures.size) {
         val b = editingBulletin ?: return@LaunchedEffect
         if (b.featureUpdates.isEmpty()) return@LaunchedEffect
         // Need features available so .verified/.changed maps have ids
         // to key off of. Wait until the road response has landed.
         if (discoveredFeatures.isEmpty()) return@LaunchedEffect
+        if (editFeaturesSeeded) return@LaunchedEffect
+        editFeaturesSeeded = true
         seedFeatureUpdatesFromBulletin(
             updates = b.featureUpdates,
+            discoveredFeatures = discoveredFeatures,
             featureStatuses = featureStatuses,
             featureChangeTypes = featureChangeTypes,
             featureChangeComments = featureChangeComments,
             featureRemoved = featureRemoved,
+            createdFeatures = createdFeatures,
+            editCreatedFeatureIds = editCreatedFeatureIds,
+            featurePhotos = featurePhotos,
         )
     }
 
@@ -428,6 +464,9 @@ fun BackroadStatusReportScreen(
                 featureChangeComments.toMap(), featureRemoved.toMap(),
                 createdFeatures.toList(), vehicles.toList(),
                 photos.map { PhotoMetaKey(it.id, it.caption, it.reference) },
+                featurePhotos.mapValues { entry ->
+                    entry.value.map { PhotoMetaKey(it.id, it.caption, it.reference) }
+                },
                 roadNameState,
             )
         }
@@ -444,6 +483,9 @@ fun BackroadStatusReportScreen(
                         featureChangeComments.toMap(), featureRemoved.toMap(),
                         createdFeatures.toList(), vehicles.toList(),
                         photos.map { DraftPhotoMeta(it.id, it.caption, it.reference) },
+                        featurePhotos.mapValues { entry ->
+                            entry.value.map { DraftPhotoMeta(it.id, it.caption, it.reference) }
+                        },
                         cachedRoadDetail,
                     )
                     withContext(Dispatchers.IO) { draftStore.save(snapshot) }
@@ -482,6 +524,30 @@ fun BackroadStatusReportScreen(
                 } ?: continue
                 addPhotoBytes(bytes, draftStore, photos, isNetworkAvailable, context, scope)
                 if (photos.size >= Composer.maxPhotos) break
+            }
+        }
+    }
+
+    // --- Feature photo picker launcher ---
+    // Routes picked bytes into `featurePhotos[key]` where `key` is the
+    // feature id set in `photoPickerFeatureKey` right before launch.
+    // Capped at 3 photos per feature to match the web form.
+    val featurePhotoLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetMultipleContents(),
+    ) { uris ->
+        val key = photoPickerFeatureKey
+        photoPickerFeatureKey = null
+        if (key == null || uris.isNullOrEmpty() || draftStore == null) {
+            return@rememberLauncherForActivityResult
+        }
+        scope.launch {
+            val bucket = featurePhotos.getOrPut(key) { androidx.compose.runtime.snapshots.SnapshotStateList() }
+            for (uri in uris) {
+                if (bucket.size >= Composer.maxFeaturePhotos) break
+                val bytes = withContext(Dispatchers.IO) {
+                    runCatching { context.contentResolver.openInputStream(uri)?.use { it.readBytes() } }.getOrNull()
+                } ?: continue
+                addFeaturePhotoBytes(bytes, draftStore, bucket, isNetworkAvailable, context, scope)
             }
         }
     }
@@ -618,6 +684,7 @@ fun BackroadStatusReportScreen(
                                         featureChangeComments = featureChangeComments.toMap(),
                                         featureRemoved = featureRemoved.toMap(),
                                         createdFeatures = createdFeatures.toList(),
+                                        featurePhotos = featurePhotos.mapValues { it.value.toList() },
                                         setBusy = { busy = it },
                                         setError = { errorMessage = it },
                                         setSubmittedId = { submittedId = it },
@@ -644,6 +711,7 @@ fun BackroadStatusReportScreen(
                                     featureChangeComments = featureChangeComments.toMap(),
                                     featureRemoved = featureRemoved.toMap(),
                                     createdFeatures = createdFeatures.toList(),
+                                    featurePhotos = featurePhotos.mapValues { it.value.toList() },
                                     clientSubmissionId = clientSubmissionId,
                                     roadName = roadNameState,
                                     draftSnapshot = buildDraftSnapshot(
@@ -654,6 +722,9 @@ fun BackroadStatusReportScreen(
                                         featureChangeComments.toMap(), featureRemoved.toMap(),
                                         createdFeatures.toList(), vehicles.toList(),
                                         photos.map { DraftPhotoMeta(it.id, it.caption, it.reference) },
+                                        featurePhotos.mapValues { entry ->
+                                            entry.value.map { DraftPhotoMeta(it.id, it.caption, it.reference) }
+                                        },
                                         cachedRoadDetail,
                                     ),
                                     setBusy = { busy = it },
@@ -831,15 +902,40 @@ fun BackroadStatusReportScreen(
                     )
 
                     FeaturesSection(
-                        discovered = discoveredFeatures.toList(),
+                        discovered = discoveredFeatures.toList().filter { it.id !in editCreatedFeatureIds },
                         created = createdFeatures.toList(),
                         hasGeometry = hasGeometry,
                         featureStatuses = featureStatuses,
                         featureChangeTypes = featureChangeTypes,
                         featureChangeComments = featureChangeComments,
                         featureRemoved = featureRemoved,
+                        featurePhotos = featurePhotos,
+                        expandedFeatureKey = expandedFeatureKey,
+                        onToggleExpand = { key ->
+                            expandedFeatureKey = if (expandedFeatureKey == key) null else key
+                        },
+                        onPickFeaturePhotos = { key ->
+                            photoPickerFeatureKey = key
+                            featurePhotoLauncher.launch("image/*")
+                        },
+                        onRemoveFeaturePhoto = { key, photo ->
+                            featurePhotos[key]?.removeAll { it.id == photo.id }
+                            draftStore?.removePhoto(photo.id)
+                        },
+                        onUpdateCreatedComment = { id, new ->
+                            val i = createdFeatures.indexOfFirst { it.id == id }
+                            if (i >= 0) createdFeatures[i] = createdFeatures[i].copy(
+                                comment = new.ifBlank { null },
+                            )
+                        },
                         geometry = geometry,
-                        onRemoveCreated = { id -> createdFeatures.removeAll { it.id == id } },
+                        onRemoveCreated = { id ->
+                            createdFeatures.removeAll { it.id == id }
+                            // Collapse + drop feature-photo bucket so
+                            // orphaned bytes don't linger in the queue.
+                            if (expandedFeatureKey == id) expandedFeatureKey = null
+                            featurePhotos.remove(id)?.forEach { draftStore?.removePhoto(it.id) }
+                        },
                         onAddFeature = { showAddFeatureSheet = true },
                     )
 
@@ -880,6 +976,9 @@ fun BackroadStatusReportScreen(
                                     featureChangeComments.toMap(), featureRemoved.toMap(),
                                     createdFeatures.toList(), vehicles.toList(),
                                     photos.map { DraftPhotoMeta(it.id, it.caption, it.reference) },
+                                    featurePhotos.mapValues { entry ->
+                                        entry.value.map { DraftPhotoMeta(it.id, it.caption, it.reference) }
+                                    },
                                     cachedRoadDetail,
                                 )
                                 draftStore.save(snap)
@@ -915,6 +1014,9 @@ fun BackroadStatusReportScreen(
                             featureChangeComments.toMap(), featureRemoved.toMap(),
                             createdFeatures.toList(), vehicles.toList(),
                             photos.map { DraftPhotoMeta(it.id, it.caption, it.reference) },
+                            featurePhotos.mapValues { entry ->
+                                entry.value.map { DraftPhotoMeta(it.id, it.caption, it.reference) }
+                            },
                             cachedRoadDetail,
                         )
                         draftStore.save(snap)
@@ -1032,6 +1134,10 @@ fun BackroadStatusReportScreen(
                 existingFeatures = createdFeatureMarkers,
                 onSave = { f ->
                     createdFeatures.add(f)
+                    // Open the accordion on the freshly-added feature so
+                    // the user lands on its comment + photo drawer; any
+                    // previously-open row collapses automatically.
+                    expandedFeatureKey = f.id
                     showAddFeatureSheet = false
                 },
                 onCancel = { showAddFeatureSheet = false },
@@ -1327,6 +1433,12 @@ private fun FeaturesSection(
     featureChangeTypes: androidx.compose.runtime.snapshots.SnapshotStateMap<String, String>,
     featureChangeComments: androidx.compose.runtime.snapshots.SnapshotStateMap<String, String>,
     featureRemoved: androidx.compose.runtime.snapshots.SnapshotStateMap<String, Boolean>,
+    featurePhotos: androidx.compose.runtime.snapshots.SnapshotStateMap<String, androidx.compose.runtime.snapshots.SnapshotStateList<DraftPhotoState>>,
+    expandedFeatureKey: String?,
+    onToggleExpand: (String) -> Unit,
+    onPickFeaturePhotos: (String) -> Unit,
+    onRemoveFeaturePhoto: (String, DraftPhotoState) -> Unit,
+    onUpdateCreatedComment: (String, String) -> Unit,
     geometry: RoadGeometry,
     onRemoveCreated: (String) -> Unit,
     onAddFeature: () -> Unit,
@@ -1357,9 +1469,31 @@ private fun FeaturesSection(
                     featureChangeTypes = featureChangeTypes,
                     featureChangeComments = featureChangeComments,
                     featureRemoved = featureRemoved,
+                    featurePhotos = featurePhotos,
+                    expanded = expandedFeatureKey == item.id,
+                    onToggleExpand = { onToggleExpand(item.id) },
+                    onPickFeaturePhotos = { onPickFeaturePhotos(item.id) },
+                    onRemoveFeaturePhoto = { p -> onRemoveFeaturePhoto(item.id, p) },
                     geometry = geometry,
                 )
-                is CreatedFeature -> CreatedFeatureRow(feature = item, geometry = geometry, onRemove = { onRemoveCreated(item.id) })
+                is CreatedFeature -> CreatedFeatureRow(
+                    feature = item,
+                    featurePhotos = featurePhotos,
+                    expanded = expandedFeatureKey == item.id,
+                    onToggleExpand = { onToggleExpand(item.id) },
+                    onPickFeaturePhotos = { onPickFeaturePhotos(item.id) },
+                    onRemoveFeaturePhoto = { p -> onRemoveFeaturePhoto(item.id, p) },
+                    onCommentChange = { new -> onUpdateCreatedComment(item.id, new) },
+                    onPhotoCaptionChange = { photo, new ->
+                        val bucket = featurePhotos[item.id] ?: return@CreatedFeatureRow
+                        val i = bucket.indexOfFirst { it.id == photo.id }
+                        if (i >= 0) bucket[i] = bucket[i].copy(
+                            caption = if (new.length > 200) new.take(200) else new,
+                        )
+                    },
+                    geometry = geometry,
+                    onRemove = { onRemoveCreated(item.id) },
+                )
             }
             key(key) {}
         }
@@ -1379,15 +1513,36 @@ private fun DiscoveredFeatureRow(
     featureChangeTypes: androidx.compose.runtime.snapshots.SnapshotStateMap<String, String>,
     featureChangeComments: androidx.compose.runtime.snapshots.SnapshotStateMap<String, String>,
     featureRemoved: androidx.compose.runtime.snapshots.SnapshotStateMap<String, Boolean>,
+    featurePhotos: androidx.compose.runtime.snapshots.SnapshotStateMap<String, androidx.compose.runtime.snapshots.SnapshotStateList<DraftPhotoState>>,
+    expanded: Boolean,
+    onToggleExpand: () -> Unit,
+    onPickFeaturePhotos: () -> Unit,
+    onRemoveFeaturePhoto: (DraftPhotoState) -> Unit,
     geometry: RoadGeometry,
 ) {
     val status = featureStatuses[feature.id] ?: FeatureStatus.unverified
-    val options = FeatureTransition.options(feature.type)
+    val removed = featureRemoved[feature.id] ?: false
+    val picker = FeaturePickerOption.from(status, removed)
+    val transitionOptions = FeatureTransition.options(feature.type)
     val isManaged = FeatureIcon.isManaged(feature.type)
     val effectiveType = if (status == FeatureStatus.changed)
         featureChangeTypes[feature.id] ?: feature.type else feature.type
+    val strike = picker == FeaturePickerOption.notPresent
+    // "Not Present" keeps the drawer closed — matches iOS.
+    val showDrawer = expanded && picker != FeaturePickerOption.notPresent
+    val interactionSource = remember { MutableInteractionSource() }
 
-    Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(
+                enabled = !isManaged,
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onToggleExpand,
+            ),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             FeatureSvgImage(typeName = effectiveType, modifier = Modifier.size(24.dp))
             Spacer(Modifier.size(10.dp))
@@ -1397,7 +1552,9 @@ private fun DiscoveredFeatureRow(
             ) {
                 Text(
                     feature.displayName,
-                    style = MaterialTheme.typography.titleSmall,
+                    style = MaterialTheme.typography.titleSmall.copy(
+                        textDecoration = if (strike) androidx.compose.ui.text.style.TextDecoration.LineThrough else null,
+                    ),
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -1406,61 +1563,249 @@ private fun DiscoveredFeatureRow(
                     Spacer(Modifier.size(6.dp))
                     Text(
                         it,
-                        style = MaterialTheme.typography.bodySmall,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            textDecoration = if (strike) androidx.compose.ui.text.style.TextDecoration.LineThrough else null,
+                        ),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                     )
                 }
             }
-            // Status picker.
-            var expanded by remember { mutableStateOf(false) }
+            // Status picker — 4 options mapping back onto the 3-case
+            // enum + removed flag via `FeaturePickerOption.storage`.
+            var menuOpen by remember { mutableStateOf(false) }
             Box {
-                SelectorButton(label = status.displayName, enabled = !isManaged, onClick = { expanded = true })
-                DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                    for (s in FeatureStatus.entries) {
-                        DropdownMenuItem(text = { Text(s.displayName) }, onClick = { expanded = false; featureStatuses[feature.id] = s })
+                SelectorButton(label = picker.displayName, enabled = !isManaged, onClick = { menuOpen = true })
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    for (opt in FeaturePickerOption.entries) {
+                        DropdownMenuItem(
+                            text = { Text(opt.displayName) },
+                            onClick = {
+                                menuOpen = false
+                                val (s, r) = opt.storage
+                                featureStatuses[feature.id] = s
+                                featureRemoved[feature.id] = r
+                                // Opening the drawer from the picker
+                                // keeps the user's focus in one place
+                                // after they switch status.
+                                if (!expanded && opt != FeaturePickerOption.notPresent) {
+                                    onToggleExpand()
+                                }
+                            },
+                        )
                     }
                 }
             }
         }
-        feature.description?.let { desc -> Text(desc, style = MaterialTheme.typography.bodySmall) }
-        if (status == FeatureStatus.changed) {
-            val removed = featureRemoved[feature.id] ?: false
-            if (options != null) {
-                Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    for (opt in options) {
-                        val selected = (featureChangeTypes[feature.id] ?: feature.type) == opt.rawValue
-                        TextButton(
-                            enabled = !removed,
-                            onClick = { featureChangeTypes[feature.id] = opt.rawValue },
-                            modifier = Modifier.background(
-                                if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.18f) else Color.Transparent,
-                                RoundedCornerShape(10.dp),
-                            ),
-                        ) { Text(opt.displayName) }
+        AnimatedVisibility(
+            visible = showDrawer,
+            // Keep shrink + fade on the same tween so the content finishes
+            // fading at exactly the moment the row height reaches zero —
+            // defaults leave a tail where the still-visible drawer snaps
+            // off abruptly.
+            enter = fadeIn(tween(220)) + expandVertically(tween(220)),
+            exit = fadeOut(tween(220)) + shrinkVertically(tween(220)),
+        ) {
+            FeatureDrawerBody(
+                picker = picker,
+                description = feature.description,
+                comment = featureChangeComments[feature.id].orEmpty(),
+                onCommentChange = { new ->
+                    featureChangeComments[feature.id] = if (new.length > 200) new.take(200) else new
+                },
+                transitionOptions = transitionOptions,
+                selectedTransition = featureChangeTypes[feature.id] ?: feature.type,
+                onSelectTransition = { featureChangeTypes[feature.id] = it },
+                photos = featurePhotos[feature.id].orEmpty(),
+                onPickPhotos = onPickFeaturePhotos,
+                onRemovePhoto = onRemoveFeaturePhoto,
+                onPhotoCaptionChange = { photo, new ->
+                    val bucket = featurePhotos[feature.id] ?: return@FeatureDrawerBody
+                    val i = bucket.indexOfFirst { it.id == photo.id }
+                    if (i >= 0) bucket[i] = bucket[i].copy(caption = if (new.length > 200) new.take(200) else new)
+                },
+            )
+        }
+    }
+}
+
+/**
+ * Shared drawer body rendered in the accordion for both discovered and
+ * created features. Content differs by [picker] option:
+ *  - didntSee  → disabled description field (user hasn't inspected)
+ *  - noChange  → optional comment + photos
+ *  - changed   → transition picker (if any) + comment + photos
+ */
+@Composable
+private fun FeatureDrawerBody(
+    picker: FeaturePickerOption,
+    description: String?,
+    comment: String,
+    onCommentChange: (String) -> Unit,
+    transitionOptions: List<FeatureTransition.TypeOption>?,
+    selectedTransition: String,
+    onSelectTransition: (String) -> Unit,
+    photos: List<DraftPhotoState>,
+    onPickPhotos: () -> Unit,
+    onRemovePhoto: (DraftPhotoState) -> Unit,
+    onPhotoCaptionChange: (DraftPhotoState, String) -> Unit,
+) {
+    Column(
+        modifier = Modifier.padding(top = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        when (picker) {
+            FeaturePickerOption.didntSee -> {
+                OutlinedTextField(
+                    value = description.orEmpty(),
+                    onValueChange = {},
+                    enabled = false,
+                    placeholder = { Text("No Comment") },
+                    modifier = Modifier.fillMaxWidth(),
+                    minLines = 2,
+                    maxLines = 4,
+                )
+            }
+            FeaturePickerOption.noChange -> {
+                OutlinedTextField(
+                    value = comment,
+                    onValueChange = onCommentChange,
+                    placeholder = { Text(description.orEmpty().ifEmpty { "Add a comment (optional)" }) },
+                    modifier = Modifier.fillMaxWidth(),
+                    minLines = 2,
+                    maxLines = 4,
+                )
+                FeaturePhotosEditor(
+                    photos = photos,
+                    onPickPhotos = onPickPhotos,
+                    onRemove = onRemovePhoto,
+                    onCaptionChange = onPhotoCaptionChange,
+                )
+            }
+            FeaturePickerOption.changed -> {
+                if (transitionOptions != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        for (opt in transitionOptions) {
+                            val selected = selectedTransition == opt.rawValue
+                            TextButton(
+                                onClick = { onSelectTransition(opt.rawValue) },
+                                modifier = Modifier.background(
+                                    if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.18f) else Color.Transparent,
+                                    RoundedCornerShape(10.dp),
+                                ),
+                            ) { Text(opt.displayName) }
+                        }
                     }
                 }
+                OutlinedTextField(
+                    value = comment,
+                    onValueChange = onCommentChange,
+                    label = { Text("Comment (optional)") },
+                    modifier = Modifier.fillMaxWidth(),
+                    minLines = 2,
+                    maxLines = 4,
+                )
+                FeaturePhotosEditor(
+                    photos = photos,
+                    onPickPhotos = onPickPhotos,
+                    onRemove = onRemovePhoto,
+                    onCaptionChange = onPhotoCaptionChange,
+                )
             }
-            OutlinedTextField(
-                value = featureChangeComments[feature.id].orEmpty(),
-                onValueChange = { new -> featureChangeComments[feature.id] = if (new.length > 200) new.take(200) else new },
-                label = { Text("Comment (optional)") },
-                enabled = !removed,
-                modifier = Modifier.fillMaxWidth(),
-                minLines = 2,
-                maxLines = 4,
-            )
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("No longer present", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                Switch(checked = removed, onCheckedChange = { featureRemoved[feature.id] = it })
+            FeaturePickerOption.notPresent -> {
+                // Drawer stays closed for Not Present — caller already
+                // gates on this, so this branch is defensive only.
             }
         }
     }
 }
 
 @Composable
-private fun CreatedFeatureRow(feature: CreatedFeature, geometry: RoadGeometry, onRemove: () -> Unit) {
-    Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+private fun FeaturePhotosEditor(
+    photos: List<DraftPhotoState>,
+    onPickPhotos: () -> Unit,
+    onRemove: (DraftPhotoState) -> Unit,
+    onCaptionChange: (DraftPhotoState, String) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        TextButton(
+            onClick = onPickPhotos,
+            enabled = photos.size < Composer.maxFeaturePhotos,
+        ) {
+            Icon(Icons.Filled.PhotoLibrary, contentDescription = null)
+            Spacer(Modifier.size(4.dp))
+            Text("Add Photos")
+        }
+        Text(
+            "Up to ${Composer.maxFeaturePhotos} photos per feature.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        for (photo in photos) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 220.dp)
+                        .border(
+                            1.dp,
+                            MaterialTheme.colorScheme.outlineVariant,
+                            RoundedCornerShape(10.dp),
+                        ),
+                ) {
+                    AsyncImage(
+                        model = photo.data ?: photo.reference,
+                        contentDescription = null,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    IconButton(
+                        onClick = { onRemove(photo) },
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(6.dp)
+                            .background(Color.Black.copy(alpha = 0.55f), CircleShape),
+                    ) { Icon(Icons.Filled.Delete, contentDescription = "Remove photo", tint = Color.White) }
+                }
+                OutlinedTextField(
+                    value = photo.caption,
+                    onValueChange = { new -> onCaptionChange(photo, new) },
+                    placeholder = { Text("Caption (optional)") },
+                    modifier = Modifier.fillMaxWidth(),
+                    minLines = 1,
+                    maxLines = 3,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CreatedFeatureRow(
+    feature: CreatedFeature,
+    featurePhotos: androidx.compose.runtime.snapshots.SnapshotStateMap<String, androidx.compose.runtime.snapshots.SnapshotStateList<DraftPhotoState>>,
+    expanded: Boolean,
+    onToggleExpand: () -> Unit,
+    onPickFeaturePhotos: () -> Unit,
+    onRemoveFeaturePhoto: (DraftPhotoState) -> Unit,
+    onCommentChange: (String) -> Unit,
+    onPhotoCaptionChange: (DraftPhotoState, String) -> Unit,
+    geometry: RoadGeometry,
+    onRemove: () -> Unit,
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onToggleExpand,
+            ),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             FeatureSvgImage(typeName = feature.type.wire, modifier = Modifier.size(24.dp))
             Spacer(Modifier.size(10.dp))
@@ -1496,7 +1841,28 @@ private fun CreatedFeatureRow(feature: CreatedFeature, geometry: RoadGeometry, o
             }
             IconButton(onClick = onRemove) { Icon(Icons.Filled.Close, contentDescription = "Remove feature") }
         }
-        feature.comment?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+        AnimatedVisibility(
+            visible = expanded,
+            enter = fadeIn(tween(220)) + expandVertically(tween(220)),
+            exit = fadeOut(tween(220)) + shrinkVertically(tween(220)),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = feature.comment.orEmpty(),
+                    onValueChange = { new -> onCommentChange(if (new.length > 200) new.take(200) else new) },
+                    label = { Text("Comment (optional)") },
+                    modifier = Modifier.fillMaxWidth(),
+                    minLines = 2,
+                    maxLines = 4,
+                )
+                FeaturePhotosEditor(
+                    photos = featurePhotos[feature.id].orEmpty(),
+                    onPickPhotos = onPickFeaturePhotos,
+                    onRemove = onRemoveFeaturePhoto,
+                    onCaptionChange = onPhotoCaptionChange,
+                )
+            }
+        }
     }
 }
 
@@ -1637,6 +2003,7 @@ private fun draftFingerprint(
     createdFeatures: List<CreatedFeature>,
     vehicles: List<VehicleCategory>,
     photos: List<PhotoMetaKey>,
+    featurePhotos: Map<String, List<PhotoMetaKey>>,
     roadName: String,
 ): Int {
     var h = description.hashCode()
@@ -1652,6 +2019,7 @@ private fun draftFingerprint(
     h = 31 * h + createdFeatures.hashCode()
     h = 31 * h + vehicles.hashCode()
     h = 31 * h + photos.hashCode()
+    h = 31 * h + featurePhotos.hashCode()
     h = 31 * h + roadName.hashCode()
     return h
 }
@@ -1675,6 +2043,7 @@ private fun buildDraftSnapshot(
     createdFeatures: List<CreatedFeature>,
     vehicles: List<VehicleCategory>,
     photoMetas: List<DraftPhotoMeta>,
+    featurePhotoMetas: Map<String, List<DraftPhotoMeta>>,
     cachedRoad: RoadDetail?,
 ): Draft = Draft(
     id = draftId,
@@ -1696,6 +2065,7 @@ private fun buildDraftSnapshot(
     createdFeatures = createdFeatures,
     vehicles = vehicles,
     photos = photoMetas,
+    featurePhotos = featurePhotoMetas,
     cachedRoad = cachedRoad,
 )
 
@@ -1894,6 +2264,36 @@ private suspend fun addPhotoBytes(
 }
 
 /**
+ * Feature-photo variant of [addPhotoBytes]. Caps at
+ * [Composer.maxFeaturePhotos], writes bytes to the shared draft store,
+ * and upgrades the row's reference once the eager upload lands.
+ */
+private suspend fun addFeaturePhotoBytes(
+    bytes: ByteArray,
+    draftStore: DraftStore,
+    bucket: MutableList<DraftPhotoState>,
+    isNetworkAvailable: Boolean,
+    context: Context,
+    scope: kotlinx.coroutines.CoroutineScope,
+) {
+    if (bucket.size >= Composer.maxFeaturePhotos) return
+    val photoId = UUID.randomUUID().toString()
+    withContext(Dispatchers.IO) { draftStore.writePhoto(photoId, bytes) }
+    val isUploading = isNetworkAvailable
+    bucket.add(
+        DraftPhotoState(
+            id = photoId,
+            data = bytes,
+            caption = "",
+            isUploading = isUploading,
+        ),
+    )
+    if (isUploading) {
+        scope.launch { uploadDraftPhoto(context, photoId, bytes, bucket) }
+    }
+}
+
+/**
  * True when the host app has declared `android.permission.CAMERA` in its
  * own manifest. We need this because if the host hasn't declared the
  * permission, `requestPermissions` returns immediately with DENIED and
@@ -1952,6 +2352,7 @@ private suspend fun submitEdit(
     featureChangeComments: Map<String, String>,
     featureRemoved: Map<String, Boolean>,
     createdFeatures: List<CreatedFeature>,
+    featurePhotos: Map<String, List<DraftPhotoState>>,
     setBusy: (Boolean) -> Unit,
     setError: (String?) -> Unit,
     setSubmittedId: (String) -> Unit,
@@ -1974,6 +2375,24 @@ private suspend fun submitEdit(
             else PhotoInput(reference = ref, caption = cap)
         }
 
+        // Edit path doesn't go through the queue, so feature photos
+        // must already have references by this point — anything still
+        // needing upload is dropped from the request body. canSubmit
+        // enforces this for bulletin-level photos; mirror the rule for
+        // feature photos.
+        //
+        // Keep empty buckets: when the user deletes every photo on a
+        // feature the bucket becomes `[]`, and we need to emit that
+        // empty list so the server clears the previously-stored
+        // photos. Dropping empty entries here makes delete-last-photo
+        // appear to silently succeed and then show up again on reload.
+        val featurePhotoInputs: Map<String, List<PhotoInput>> = featurePhotos.mapValues { (_, bucket) ->
+            bucket.mapNotNull { p ->
+                val ref = p.reference ?: return@mapNotNull null
+                PhotoInput(reference = ref, caption = p.caption)
+            }
+        }
+
         val input = UpdateBulletinInput(
             reportDate = reportDate,
             description = description,
@@ -1983,6 +2402,7 @@ private suspend fun submitEdit(
             featureUpdates = buildFeatureUpdates(
                 discoveredFeatures, featureStatuses, featureChangeTypes,
                 featureChangeComments, featureRemoved, createdFeatures,
+                featurePhotoInputs = featurePhotoInputs,
             ),
         )
         val updated = BackroadStatus.shared.updateBulletin(context, bulletinId, input)
@@ -2007,18 +2427,83 @@ private suspend fun submitEdit(
  */
 private fun seedFeatureUpdatesFromBulletin(
     updates: List<BulletinFeatureUpdate>,
+    discoveredFeatures: androidx.compose.runtime.snapshots.SnapshotStateList<RoadFeatureDetail>,
     featureStatuses: androidx.compose.runtime.snapshots.SnapshotStateMap<String, FeatureStatus>,
     featureChangeTypes: androidx.compose.runtime.snapshots.SnapshotStateMap<String, String>,
     featureChangeComments: androidx.compose.runtime.snapshots.SnapshotStateMap<String, String>,
     featureRemoved: androidx.compose.runtime.snapshots.SnapshotStateMap<String, Boolean>,
+    createdFeatures: androidx.compose.runtime.snapshots.SnapshotStateList<CreatedFeature>,
+    editCreatedFeatureIds: androidx.compose.runtime.snapshots.SnapshotStateMap<String, Boolean>,
+    featurePhotos: androidx.compose.runtime.snapshots.SnapshotStateMap<String, androidx.compose.runtime.snapshots.SnapshotStateList<DraftPhotoState>>,
 ) {
+    val discoveredIds = discoveredFeatures.map { it.id }.toHashSet()
     for (u in updates) {
+        val fid = u.featureId ?: continue
+
+        // Photos always seed under the server feature id so the drawer
+        // renders them whether the row shows as discovered or created.
+        if (u.photos.isNotEmpty()) {
+            val bucket = featurePhotos.getOrPut(fid) {
+                androidx.compose.runtime.snapshots.SnapshotStateList()
+            }
+            for (p in u.photos) {
+                bucket.add(
+                    DraftPhotoState(
+                        id = UUID.randomUUID().toString(),
+                        data = null,
+                        caption = p.caption,
+                        reference = p.reference,
+                        isUploading = false,
+                    ),
+                )
+            }
+        }
+
         if (u.created) {
-            val fid = u.featureId ?: continue
-            featureStatuses[fid] = FeatureStatus.verified
+            // Rebuild the author's original "New" row as a CreatedFeature,
+            // carrying the server-assigned id as `promotedFeatureId` so
+            // Save re-emits it as an existing-feature update instead of
+            // trying to recreate the feature. If the type is one the
+            // user can't create by hand (managed), fall back to Verified
+            // on the live feature so edits don't silently drop it.
+            val creatable = CreatableFeatureType.fromWire(u.finalType)
+            val position = u.position ?: continue
+            if (creatable != null) {
+                createdFeatures.add(
+                    CreatedFeature(
+                        id = fid,
+                        type = creatable,
+                        position = position,
+                        comment = u.comment,
+                        promotedFeatureId = fid,
+                    ),
+                )
+                editCreatedFeatureIds[fid] = true
+            } else {
+                featureStatuses[fid] = FeatureStatus.verified
+            }
             continue
         }
-        val fid = u.featureId ?: continue
+
+        // Non-created updates: if the live road no longer carries the
+        // feature (typical for removed), synthesize a discovered row
+        // from the bulletin's `previous*` fields so the editor can show
+        // the user what they originally marked.
+        if (fid !in discoveredIds) {
+            val position = u.position ?: continue
+            val type = u.previousType ?: u.finalType
+            val synthesized = RoadFeatureDetail(
+                id = fid,
+                type = type,
+                displayName = humanizeFeatureType(type),
+                description = u.previousDescription,
+                position = position,
+                photos = emptyList(),
+            )
+            discoveredFeatures.add(synthesized)
+            discoveredIds.add(fid)
+        }
+
         val hasComment = !u.comment.isNullOrEmpty()
         val typeChanged = u.previousType != null && u.finalType != u.previousType
         if (u.removed || typeChanged || hasComment) {
@@ -2033,6 +2518,13 @@ private fun seedFeatureUpdatesFromBulletin(
         }
     }
 }
+
+/** "BRIDGE_OUT" → "Bridge Out". Matches iOS `humanFeatureName`. */
+private fun humanizeFeatureType(wire: String): String =
+    wire.split('_').joinToString(" ") { part ->
+        if (part.isEmpty()) part
+        else part.lowercase(Locale.US).replaceFirstChar { it.titlecase(Locale.US) }
+    }
 
 @Suppress("LongParameterList")
 private suspend fun submit(
@@ -2054,6 +2546,7 @@ private suspend fun submit(
     featureChangeComments: Map<String, String>,
     featureRemoved: Map<String, Boolean>,
     createdFeatures: List<CreatedFeature>,
+    featurePhotos: Map<String, List<DraftPhotoState>>,
     clientSubmissionId: String,
     roadName: String,
     draftSnapshot: Draft,
@@ -2072,11 +2565,38 @@ private suspend fun submit(
         else
             buildConditionRatings(geometry, conditions, startStep)
 
-        val pending = photos.mapNotNull { p ->
-            val cap = p.caption.trim()
-            val bytes = p.data
-            if (cap.isEmpty() || bytes == null) null
-            else PendingPhoto(id = p.id, data = bytes, caption = cap, reference = p.reference)
+        val pending = ArrayList<PendingPhoto>()
+        // Bulletin-level photos — featureKey stays null so the queue
+        // routes them into CreateBulletinInput.photos at stage 2.
+        for (p in photos) {
+            val bytes = p.data ?: continue
+            if (p.caption.trim().isEmpty()) continue
+            pending.add(
+                PendingPhoto(
+                    id = p.id,
+                    data = bytes,
+                    caption = p.caption.trim(),
+                    reference = p.reference,
+                    featureKey = null,
+                ),
+            )
+        }
+        // Feature-level photos — featureKey carries the composer's
+        // feature id so the queue stitches them onto the matching
+        // featureUpdate via `clientFeatureKey`.
+        for ((featureKey, bucket) in featurePhotos) {
+            for (p in bucket) {
+                val bytes = p.data ?: continue
+                pending.add(
+                    PendingPhoto(
+                        id = p.id,
+                        data = bytes,
+                        caption = p.caption.trim(),
+                        reference = p.reference,
+                        featureKey = featureKey,
+                    ),
+                )
+            }
         }
 
         val input = CreateBulletinInput(
@@ -2208,6 +2728,15 @@ private fun buildFeatureUpdates(
     featureChangeComments: Map<String, String>,
     featureRemoved: Map<String, Boolean>,
     createdFeatures: List<CreatedFeature>,
+    /**
+     * Optional inline photo attachments keyed by the same key the
+     * composer uses for `featurePhotos`. When provided, each feature
+     * update gets its photo bucket attached directly — used in edit
+     * mode where the submit path is a straight PUT without queue
+     * routing. Fresh-create submits leave this null and let the queue
+     * stitch references in stage 2 via `clientFeatureKey`.
+     */
+    featurePhotoInputs: Map<String, List<PhotoInput>>? = null,
 ): List<FeatureUpdateInput> {
     val out = ArrayList<FeatureUpdateInput>()
     for (feature in discoveredFeatures) {
@@ -2223,6 +2752,8 @@ private fun buildFeatureUpdates(
                     finalType = feature.type,
                     removed = false,
                     created = false,
+                    photos = featurePhotoInputs?.get(feature.id),
+                    clientFeatureKey = feature.id,
                 ),
             )
             FeatureStatus.changed -> {
@@ -2238,12 +2769,34 @@ private fun buildFeatureUpdates(
                         comment = trimmed.ifEmpty { null },
                         removed = removed,
                         created = false,
+                        photos = featurePhotoInputs?.get(feature.id),
+                        clientFeatureKey = feature.id,
                     ),
                 )
             }
         }
     }
     for (feature in createdFeatures) {
+        // Edit-mode rehydrations carry the server-assigned id as
+        // `promotedFeatureId`. Emit those as existing-feature updates
+        // so the PUT lands as an edit instead of a duplicate create —
+        // mirrors the iOS bug fix from the same change set.
+        if (feature.promotedFeatureId != null) {
+            val liveId = feature.promotedFeatureId
+            out.add(
+                FeatureUpdateInput(
+                    featureId = liveId,
+                    finalType = feature.type.wire,
+                    comment = feature.comment,
+                    removed = false,
+                    created = false,
+                    position = null,
+                    photos = featurePhotoInputs?.get(liveId),
+                    clientFeatureKey = liveId,
+                ),
+            )
+            continue
+        }
         out.add(
             FeatureUpdateInput(
                 featureId = null,
@@ -2252,6 +2805,8 @@ private fun buildFeatureUpdates(
                 removed = false,
                 created = true,
                 position = feature.position,
+                photos = featurePhotoInputs?.get(feature.id),
+                clientFeatureKey = feature.id,
             ),
         )
     }
@@ -2282,6 +2837,7 @@ private fun applyDraft(
     vehiclesOut: MutableList<VehicleCategory>,
     assignSliderValues: (List<Float>) -> Unit,
     photosOut: MutableList<DraftPhotoState>,
+    featurePhotosOut: androidx.compose.runtime.snapshots.SnapshotStateMap<String, androidx.compose.runtime.snapshots.SnapshotStateList<DraftPhotoState>>,
 ) {
     assignDraftId(draft.id)
     assignDraftCreated(draft.createdAt)
@@ -2308,6 +2864,19 @@ private fun applyDraft(
             continue
         }
         photosOut.add(DraftPhotoState(id = meta.id, data = data, caption = meta.caption, reference = meta.reference))
+    }
+    featurePhotosOut.clear()
+    for ((key, metas) in draft.featurePhotos) {
+        val bucket = androidx.compose.runtime.snapshots.SnapshotStateList<DraftPhotoState>()
+        for (meta in metas) {
+            val data = draftStore.readPhoto(meta.id)
+            if (data == null) {
+                Log.i("Composer", "Draft feature photo ${meta.id} bytes missing on disk, dropping row")
+                continue
+            }
+            bucket.add(DraftPhotoState(id = meta.id, data = data, caption = meta.caption, reference = meta.reference))
+        }
+        if (bucket.isNotEmpty()) featurePhotosOut[key] = bucket
     }
     assignCached(draft.cachedRoad)
     draft.cachedRoad?.let { applyRoadDetail(it) }

@@ -89,6 +89,13 @@ data class PendingPhoto(
     val data: ByteArray,
     val caption: String,
     val reference: String? = null,
+    /**
+     * Null → bulletin-level photo (lands in `CreateBulletinInput.photos`).
+     * Non-null → feature-level photo; the matching `FeatureUpdateInput`
+     * must have the same `clientFeatureKey` so the queue can route the
+     * uploaded reference into its `photos` array at submit time.
+     */
+    val featureKey: String? = null,
 )
 
 /** Outcome of a [SubmissionQueue.submit] call. */
@@ -210,7 +217,7 @@ class SubmissionQueue internal constructor(
         val entry = StoredSubmission(
             id = UUID.randomUUID().toString(),
             input = input,
-            queuedPhotos = photos.map { QueuedPhoto(it.id, it.caption, it.reference) },
+            queuedPhotos = photos.map { QueuedPhoto(it.id, it.caption, it.reference, it.featureKey) },
             roadName = roadName,
             createdAt = System.currentTimeMillis(),
             lastError = null,
@@ -324,9 +331,11 @@ class SubmissionQueue internal constructor(
      */
     fun restore(edit: SubmissionForEdit, photoDirectory: File) {
         val entry = try {
-            json.decodeFromString(
-                StoredSubmission.serializer(),
-                String(edit.restorationPayload, Charsets.UTF_8),
+            rehydrateKeys(
+                json.decodeFromString(
+                    StoredSubmission.serializer(),
+                    String(edit.restorationPayload, Charsets.UTF_8),
+                )
             )
         } catch (t: Throwable) {
             Log.w("BackroadStatus", "restore(): couldn't decode restoration payload for ${edit.id}; skipping")
@@ -393,10 +402,37 @@ class SubmissionQueue internal constructor(
             }
         }
 
-        // Stage 2: all photos have references; build the final photos list
-        // on the bulletin input and submit.
-        val finalPhotos = photos.map { PhotoInput(reference = it.reference ?: "", caption = it.caption) }
-        val finalInput = updated.input.copy().also { it.photos = finalPhotos }
+        // Stage 2: all photos have references. Split them between the
+        // bulletin-level `photos` array and each featureUpdate's own
+        // `photos` array using the queued photo's `featureKey` as the
+        // routing hint.
+        val bulletinPhotos = ArrayList<PhotoInput>()
+        val featurePhotos = HashMap<String, MutableList<PhotoInput>>()
+        for (photo in photos) {
+            val input = PhotoInput(reference = photo.reference ?: "", caption = photo.caption)
+            val key = photo.featureKey
+            if (key != null) {
+                featurePhotos.getOrPut(key) { ArrayList() }.add(input)
+            } else {
+                bulletinPhotos.add(input)
+            }
+        }
+        val mergedUpdates = updated.input.featureUpdates.map { fu ->
+            val bucket = fu.clientFeatureKey?.let { featurePhotos.remove(it) }
+            if (bucket != null) fu.copy(photos = bucket) else fu
+        }
+        if (featurePhotos.isNotEmpty()) {
+            // Queued photos pointed at a featureUpdate that isn't in
+            // the submission any more — e.g. the composer edited the
+            // entry and dropped that feature. Log and ignore; the
+            // bulletin can still land without them.
+            Log.i(
+                "BackroadStatus",
+                "attempt() entry=${entry.id} ${featurePhotos.size} orphaned feature photo bucket(s); dropping",
+            )
+        }
+        val finalInput = updated.input.copy(featureUpdates = mergedUpdates)
+            .also { it.photos = bulletinPhotos }
         updated = updated.copy(input = finalInput, queuedPhotos = photos)
 
         return try {
@@ -484,7 +520,13 @@ class SubmissionQueue internal constructor(
 
     private fun saveToDisk(entry: StoredSubmission) {
         try {
-            val encoded = json.encodeToString(StoredSubmission.serializer(), entry)
+            // Capture clientFeatureKey off each feature update so it
+            // survives the write — the field is @Transient on the wire
+            // model and would otherwise be lost on reload.
+            val snapshot = entry.copy(
+                featureUpdateKeys = entry.input.featureUpdates.map { it.clientFeatureKey },
+            )
+            val encoded = json.encodeToString(StoredSubmission.serializer(), snapshot)
             fileFor(entry.id).writeText(encoded, Charsets.UTF_8)
         } catch (t: Throwable) {
             Log.w("BackroadStatus", "Failed to persist submission ${entry.id}: ${t.message}")
@@ -495,10 +537,26 @@ class SubmissionQueue internal constructor(
         val f = fileFor(id)
         if (!f.exists()) return null
         return try {
-            json.decodeFromString(StoredSubmission.serializer(), f.readText(Charsets.UTF_8))
+            rehydrateKeys(
+                json.decodeFromString(StoredSubmission.serializer(), f.readText(Charsets.UTF_8))
+            )
         } catch (_: Throwable) {
             null
         }
+    }
+
+    /**
+     * Applies the on-disk `featureUpdateKeys` parallel array back onto
+     * each [FeatureUpdateInput.clientFeatureKey] so stage-2 routing sees
+     * the same shape it had before the write. No-op for entries whose
+     * key list length doesn't match (legacy entries, corrupted writes).
+     */
+    private fun rehydrateKeys(entry: StoredSubmission): StoredSubmission {
+        if (entry.featureUpdateKeys.size != entry.input.featureUpdates.size) return entry
+        val updates = entry.input.featureUpdates.mapIndexed { i, fu ->
+            fu.copy(clientFeatureKey = entry.featureUpdateKeys[i])
+        }
+        return entry.copy(input = entry.input.copy(featureUpdates = updates))
     }
 
     private fun removeFromDisk(id: String) {
@@ -510,7 +568,9 @@ class SubmissionQueue internal constructor(
         val entries = storageDir.listFiles { f -> f.extension == "json" }
             ?.mapNotNull { f ->
                 try {
-                    json.decodeFromString(StoredSubmission.serializer(), f.readText(Charsets.UTF_8))
+                    rehydrateKeys(
+                        json.decodeFromString(StoredSubmission.serializer(), f.readText(Charsets.UTF_8))
+                    )
                 } catch (_: Throwable) {
                     null
                 }
@@ -594,6 +654,17 @@ internal data class StoredSubmission(
      * [SubmissionQueue.takeForEdit].
      */
     val draftSnapshot: ByteArray? = null,
+    /**
+     * Parallel to `input.featureUpdates`: each slot is the matching
+     * update's `clientFeatureKey`. [FeatureUpdateInput.clientFeatureKey]
+     * is `@Transient` so it never reaches the server — which also means
+     * it wouldn't survive the round-trip to disk. Snapshotting here
+     * keeps the routing hint available on retry.
+     *
+     * Legacy on-disk entries predate this field; absent → empty list,
+     * which decodes as "no keys".
+     */
+    val featureUpdateKeys: List<String?> = emptyList(),
 )
 
 @Serializable
@@ -601,4 +672,10 @@ internal data class QueuedPhoto(
     val id: String,
     val caption: String,
     val reference: String? = null,
+    /**
+     * Null → bulletin-level photo. Non-null → routes into
+     * `input.featureUpdates[i].photos` where `clientFeatureKey` matches.
+     * Default tolerates legacy entries written before the field existed.
+     */
+    val featureKey: String? = null,
 )

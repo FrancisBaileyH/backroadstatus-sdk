@@ -22,10 +22,53 @@ enum class FeatureStatus {
 
     val displayName: String
         get() = when (this) {
-            unverified -> "Unverified"
-            verified -> "Verified"
+            unverified -> "Didn't See"
+            verified -> "No Change"
             changed -> "Changed"
         }
+}
+
+/**
+ * UI-facing dropdown choice for a discovered feature. Four entries map
+ * onto the 3-case [FeatureStatus] + `featureRemoved` flag so the data
+ * model doesn't have to grow a fourth case — "Not Present" is just
+ * Changed-with-removed-true.
+ */
+enum class FeaturePickerOption {
+    didntSee,
+    noChange,
+    changed,
+    notPresent;
+
+    val displayName: String
+        get() = when (this) {
+            didntSee -> "Didn't See"
+            noChange -> "No Change"
+            changed -> "Changed"
+            notPresent -> "Not Present"
+        }
+
+    /** Resolves this dropdown pick into the stored `(status, removed)` pair. */
+    val storage: Pair<FeatureStatus, Boolean>
+        get() = when (this) {
+            didntSee -> FeatureStatus.unverified to false
+            noChange -> FeatureStatus.verified to false
+            changed -> FeatureStatus.changed to false
+            notPresent -> FeatureStatus.changed to true
+        }
+
+    companion object {
+        /**
+         * Derives the user's current dropdown selection from the stored
+         * `(status, removed)` pair. Changed + removed = Not Present;
+         * anything else maps 1:1 off `status`.
+         */
+        fun from(status: FeatureStatus, removed: Boolean): FeaturePickerOption = when (status) {
+            FeatureStatus.unverified -> didntSee
+            FeatureStatus.verified -> noChange
+            FeatureStatus.changed -> if (removed) notPresent else changed
+        }
+    }
 }
 
 /**

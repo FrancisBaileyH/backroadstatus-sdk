@@ -44,6 +44,17 @@ enum class CreatableFeatureType(val wire: String) {
             WARNING -> "Warning"
             FOOT_BRIDGE -> "Foot Bridge"
         }
+
+    companion object {
+        /**
+         * Reverse of [wire]. Returns null for server-managed feature
+         * types the user isn't allowed to create by hand (e.g.
+         * HYDRO_STATION, BRIDGE_UNKNOWN); callers should fall back to
+         * their own handling in that case.
+         */
+        fun fromWire(wire: String): CreatableFeatureType? =
+            entries.firstOrNull { it.wire == wire }
+    }
 }
 
 /**
@@ -58,6 +69,15 @@ data class CreatedFeature(
     /** `[lon, lat]`. Always snapped to a vertex in the road's coordinate array. */
     val position: List<Double>,
     val comment: String? = null,
+    /**
+     * Live `PathFeature.id` the server assigned when the originating
+     * bulletin promoted this created feature. Non-null only when the
+     * composer is editing a prior bulletin — the row still renders as
+     * a "New" entry so the user sees their original authoring intent,
+     * but Save (PUT) emits it as an existing-feature update so the
+     * server doesn't reject it as a duplicate create.
+     */
+    val promotedFeatureId: String? = null,
 )
 
 /**
@@ -105,6 +125,8 @@ object Composer {
     const val marginSteps: Float = 2f
     const val jumpFraction: Float = 0.10f
     const val maxPhotos = 8
+    /** Upper bound on photos attached to a single feature update. */
+    const val maxFeaturePhotos = 3
     const val maxVehicles = 3
     val captionRange = 8..200
 }

@@ -22,6 +22,7 @@ import kotlinx.coroutines.withContext
 import org.maplibre.android.MapLibre
 import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.MapView
+import org.maplibre.android.maps.Style
 
 /**
  * Compose wrapper that hosts a MapLibre [MapView], wraps it in a
@@ -37,7 +38,19 @@ import org.maplibre.android.maps.MapView
  * ```
  */
 @Composable
-fun MapLibreComposerMap(binding: ComposerMapBinding, modifier: Modifier = Modifier) {
+fun MapLibreComposerMap(
+    binding: ComposerMapBinding,
+    modifier: Modifier = Modifier,
+    /**
+     * Fires once the style has finished loading, with both the
+     * provider and the raw MapLibre [Style]. Host apps use this to
+     * install vendor-level extensions — a terrain contour layer, custom
+     * tile sources, raster overlays — against the composer map without
+     * having to re-await the map view themselves. Called after the
+     * provider's own `onStyleLoaded` subscribers have run.
+     */
+    onStyleReady: ((MapLibreMapProvider, Style) -> Unit)? = null,
+) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -52,6 +65,13 @@ fun MapLibreComposerMap(binding: ComposerMapBinding, modifier: Modifier = Modifi
         map.setMinZoomPreference(4.0)
         map.setMaxZoomPreference(18.0)
         val provider = MapLibreMapProvider(mapView, map)
+        if (onStyleReady != null) {
+            val previous = provider.onStyleLoaded
+            provider.onStyleLoaded = {
+                previous?.invoke()
+                provider.mapLibreStyle?.let { style -> onStyleReady(provider, style) }
+            }
+        }
         binding.onReady(provider)
         val prepared = withContext(Dispatchers.IO) {
             StylePreparation.prepare(context, binding.styleUrl)
