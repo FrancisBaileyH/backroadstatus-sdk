@@ -387,13 +387,31 @@ public struct RoadFeatureDetail: Sendable, Identifiable, Equatable, Codable {
     public let description: String?
     /// `[lon, lat]`.
     public let position: [Double]
+    /// Photos attached to the feature. First entry is the one promoted
+    /// from the latest bulletin's featureUpdate; up to 3 total.
+    public let photos: [BulletinPhoto]
 
-    public init(id: String, type: String, displayName: String, description: String?, position: [Double]) {
+    public init(id: String, type: String, displayName: String, description: String?, position: [Double], photos: [BulletinPhoto] = []) {
         self.id = id
         self.type = type
         self.displayName = displayName
         self.description = description
         self.position = position
+        self.photos = photos
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, type, displayName, description, position, photos
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        type = try c.decode(String.self, forKey: .type)
+        displayName = try c.decode(String.self, forKey: .displayName)
+        description = try c.decodeIfPresent(String.self, forKey: .description)
+        position = try c.decode([Double].self, forKey: .position)
+        photos = try c.decodeIfPresent([BulletinPhoto].self, forKey: .photos) ?? []
     }
 }
 
@@ -477,6 +495,29 @@ public struct BulletinFeatureUpdate: Decodable, Sendable {
     public let comment: String?
     public let removed: Bool
     public let created: Bool
+    /// Photos the user attached to this feature update. Up to 3. Shape
+    /// mirrors `BulletinPhoto` — reference + thumbnail + caption, with
+    /// an optional EXIF location. Empty when the user didn't attach any.
+    public let photos: [BulletinPhoto]
+
+    private enum CodingKeys: String, CodingKey {
+        case featureId, finalType, previousType, previousDescription, position
+        case distanceMeters, comment, removed, created, photos
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        featureId = try c.decodeIfPresent(String.self, forKey: .featureId)
+        finalType = try c.decode(String.self, forKey: .finalType)
+        previousType = try c.decode(String.self, forKey: .previousType)
+        previousDescription = try c.decodeIfPresent(String.self, forKey: .previousDescription)
+        position = try c.decode([Double].self, forKey: .position)
+        distanceMeters = try c.decodeIfPresent(Double.self, forKey: .distanceMeters)
+        comment = try c.decodeIfPresent(String.self, forKey: .comment)
+        removed = try c.decodeIfPresent(Bool.self, forKey: .removed) ?? false
+        created = try c.decodeIfPresent(Bool.self, forKey: .created) ?? false
+        photos = try c.decodeIfPresent([BulletinPhoto].self, forKey: .photos) ?? []
+    }
 }
 
 public struct BulletinPage: Decodable, Sendable {
@@ -494,9 +535,16 @@ public struct BulletinConditionRating: Decodable, Sendable {
     public let point: [Double]
     /// Enum name of the server's `PathCondition` ("NOMINAL", "DEGRADED", …).
     public let condition: String
+    /// Distance along the road where the condition segment this entry
+    /// anchors begins, in metres. Optional on the wire so older server
+    /// versions that don't yet return the field decode without failure.
+    public let startMeters: Double?
+    /// Distance along the road where the condition segment ends. Nil on
+    /// servers that don't expose per-segment distances.
+    public let endMeters: Double?
 }
 
-public struct BulletinPhoto: Decodable, Sendable {
+public struct BulletinPhoto: Codable, Sendable, Equatable {
     public let reference: String
     public let thumbnailReference: String
     public let caption: String
@@ -504,6 +552,13 @@ public struct BulletinPhoto: Decodable, Sendable {
     /// the photo had no GPS fix. The controller flattens the underlying
     /// `metadata.location` object into this field before responding.
     public let location: [Double]?
+
+    public init(reference: String, thumbnailReference: String, caption: String, location: [Double]? = nil) {
+        self.reference = reference
+        self.thumbnailReference = thumbnailReference
+        self.caption = caption
+        self.location = location
+    }
 }
 
 public struct BulletinVehicle: Decodable, Sendable {
@@ -600,13 +655,19 @@ public struct FeatureUpdateInput: Codable, Sendable {
     public let removed: Bool
     public let created: Bool
     public let position: [Double]?
-    public init(featureId: String?, finalType: String, comment: String? = nil, removed: Bool = false, created: Bool = false, position: [Double]? = nil) {
+    /// Photos to attach to this feature update, up to 3. Each reference
+    /// must have been returned by `POST /draft/upload`. Encoded only when
+    /// non-nil so older servers that don't understand the field aren't
+    /// forced to parse an empty array.
+    public var photos: [PhotoInput]?
+    public init(featureId: String?, finalType: String, comment: String? = nil, removed: Bool = false, created: Bool = false, position: [Double]? = nil, photos: [PhotoInput]? = nil) {
         self.featureId = featureId
         self.finalType = finalType
         self.comment = comment
         self.removed = removed
         self.created = created
         self.position = position
+        self.photos = photos
     }
 }
 
