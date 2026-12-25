@@ -110,6 +110,30 @@ struct ReportComposerView<Map: View>: View {
     /// Keyed by feature id; missing / false both mean "still there."
     @State private var featureRemoved: [String: Bool] = [:]
     @State private var createdFeatures: [CreatedFeature] = []
+    /// Live feature ids that the server *originally* came from a
+    /// `created=true` featureUpdate on the bulletin being edited. They
+    /// now exist as live PathFeatures (and would otherwise land in
+    /// `discoveredFeatures` via `applyRoadDetail`), but the composer
+    /// surfaces them in the `createdFeatures` section so the edit view
+    /// matches what the user submitted. Filtered out of `mergeFeatures`.
+    @State private var editCreatedFeatureIds: Set<String> = []
+    /// Photos the user has attached to individual features. Keyed by the
+    /// discovered feature's id, or by the created feature's
+    /// `id.uuidString`. Each row goes through the same eager-upload
+    /// pipeline as bulletin-level photos. Capped at `Composer.maxFeaturePhotos`
+    /// per feature.
+    @State private var featurePhotos: [String: [DraftPhotoState]] = [:]
+    /// Feature currently receiving photos from PhotosPicker — set when the
+    /// user taps "Add photo" on a specific feature row so the picker-item
+    /// callback knows which bucket to deposit into.
+    @State private var photoPickerFeatureKey: String?
+    @State private var featurePickerItems: [PhotosPickerItem] = []
+    /// Discovered / created feature rows the user has tapped open for the
+    /// accordion drawer. For discovered features: feature.id. For
+    /// created features: UUID string. Independent of selection status.
+    /// At most one feature's drawer is open at a time — picking a status
+    /// on another row (or tapping it) collapses the previous one.
+    @State private var expandedFeatureKey: String?
     @State private var showAddFeatureSheet: Bool = false
     @State private var showConditionsInfo: Bool = false
     /// Modes of travel the user ticked for this trip. Optional; capped at
@@ -299,6 +323,9 @@ struct ReportComposerView<Map: View>: View {
         for f in discoveredFeatures { byId[f.id] = f }
         var added = 0
         for f in newFeatures where byId[f.id] == nil {
+            // Edit-mode: features that were created by the bulletin
+            // being edited live in `createdFeatures`, not here.
+            if editCreatedFeatureIds.contains(f.id) { continue }
             byId[f.id] = f
             added += 1
         }
@@ -340,6 +367,7 @@ struct ReportComposerView<Map: View>: View {
                 && captionsOk
                 && nothingInFlight
                 && allReferenced
+                && allFeaturePhotosReferenced
                 && !busy
                 && submittedId == nil
         }
@@ -554,6 +582,10 @@ struct ReportComposerView<Map: View>: View {
             .onChange(of: submissionQueue.isNetworkAvailable) { online in
                 if online { reuploadPendingPhotosIfOnline() }
             }
+            .onChange(of: featurePickerItems) { items in
+                guard !items.isEmpty, let key = photoPickerFeatureKey else { return }
+                Task { await ingestFeaturePhotos(key: key, items: items) }
+            }
             .sheet(isPresented: $showAddFeatureSheet) {
                 AddFeatureView(
                     pathId: roadId,
@@ -561,7 +593,13 @@ struct ReportComposerView<Map: View>: View {
                     roadCoordinates: geometry.coordinates,
                     roadConditions: roadConditions,
                     existingFeatures: createdFeatureMarkers,
-                    onSave: { createdFeatures.append($0) },
+                    onSave: { feature in
+                        createdFeatures.append(feature)
+                        // Open the new row so the user can immediately
+                        // add a comment and photos — the sheet used to
+                        // collect the comment itself.
+                        expandedFeatureKey = feature.id.uuidString
+                    },
                     mapBuilder: mapBuilder
                 )
             }
@@ -716,21 +754,33 @@ struct ReportComposerView<Map: View>: View {
 
     @ViewBuilder
     private func createdFeatureRow(feature: CreatedFeature) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let key = feature.id.uuidString
+        let isExpanded = expandedFeatureKey == key
+        VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 10) {
-                feature.type.icon
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 24, height: 24)
-                featureTitleLine(
-                    name: feature.type.displayName,
-                    position: feature.position,
-                    badge: "New",
-                    badgeColor: .green
-                )
-                .layoutPriority(1)
+                Button {
+                    toggleExpanded(key)
+                } label: {
+                    HStack(alignment: .center, spacing: 10) {
+                        feature.type.icon
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 24, height: 24)
+                        featureTitleLine(
+                            name: feature.type.displayName,
+                            position: feature.position,
+                            badge: "New",
+                            badgeColor: .green
+                        )
+                        .layoutPriority(1)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
                 Spacer(minLength: 4)
                 Button {
+                    featurePhotos.removeValue(forKey: key)
+                    if expandedFeatureKey == key { expandedFeatureKey = nil }
                     createdFeatures.removeAll { $0.id == feature.id }
                 } label: {
                     Image(systemName: "xmark.circle.fill")
@@ -738,13 +788,44 @@ struct ReportComposerView<Map: View>: View {
                 }
                 .buttonStyle(.plain)
             }
-            if let comment = feature.comment {
-                Text(comment)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(3)
+            if isExpanded {
+                createdFeatureCommentEditor(for: feature.id)
+                featurePhotosEditor(key: key)
             }
         }
+        .animation(.easeInOut(duration: 0.2), value: expandedFeatureKey)
+    }
+
+    /// Multi-line comment editor for a user-created feature. Writes
+    /// directly back into the `CreatedFeature` entry so `buildFeatureUpdates`
+    /// picks it up at submit time.
+    @ViewBuilder
+    private func createdFeatureCommentEditor(for featureId: UUID) -> some View {
+        let binding = Binding<String>(
+            get: {
+                createdFeatures.first(where: { $0.id == featureId })?.comment ?? ""
+            },
+            set: { newValue in
+                guard let idx = createdFeatures.firstIndex(where: { $0.id == featureId }) else { return }
+                createdFeatures[idx].comment = String(newValue.prefix(200))
+            }
+        )
+        ZStack(alignment: .topLeading) {
+            TextEditor(text: binding)
+                .scrollContentBackground(.hidden)
+                .padding(6)
+                .frame(minHeight: 84)
+                .font(.footnote)
+            if binding.wrappedValue.isEmpty {
+                Text("Describe the feature…")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 14)
+                    .allowsHitTesting(false)
+            }
+        }
+        .background(Color(uiColor: .secondarySystemFill), in: RoundedRectangle(cornerRadius: 10))
     }
 
     @ViewBuilder
@@ -759,25 +840,52 @@ struct ReportComposerView<Map: View>: View {
         let effectiveType = (status == .changed)
             ? (featureChangeTypes[feature.id] ?? feature.type)
             : feature.type
+        let isExpanded = expandedFeatureKey == feature.id
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 10) {
-                FeatureIcon.image(for: effectiveType)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 24, height: 24)
-                featureTitleLine(
-                    name: feature.displayName,
-                    position: feature.position
-                )
-                .layoutPriority(1)
+                Button {
+                    guard !isManaged else { return }
+                    toggleExpanded(feature.id)
+                } label: {
+                    HStack(alignment: .center, spacing: 10) {
+                        FeatureIcon.image(for: effectiveType)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 24, height: 24)
+                        featureTitleLine(
+                            name: feature.displayName,
+                            position: feature.position,
+                            strikethrough: featureRemoved[feature.id] ?? false
+                        )
+                        .layoutPriority(1)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(isManaged)
                 Spacer(minLength: 4)
                 Picker("", selection: Binding(
-                    get: { featureStatuses[feature.id] ?? .unverified },
-                    set: { featureStatuses[feature.id] = $0 }
+                    get: {
+                        FeaturePickerOption.from(
+                            status: featureStatuses[feature.id] ?? .unverified,
+                            removed: featureRemoved[feature.id] ?? false
+                        )
+                    },
+                    set: { picked in
+                        let resolved = picked.storage
+                        featureStatuses[feature.id] = resolved.status
+                        featureRemoved[feature.id] = resolved.removed
+                        // Opening this row as part of the selection keeps
+                        // only one drawer open at a time — picking another
+                        // feature's status collapses the previous one.
+                        if resolved.status != .unverified {
+                            expandedFeatureKey = feature.id
+                        }
+                    }
                 )) {
-                    ForEach(FeatureStatus.allCases) { s in
-                        Text(s.displayName).tag(s)
+                    ForEach(FeaturePickerOption.allCases) { option in
+                        Text(option.displayName).tag(option)
                     }
                 }
                 .pickerStyle(.menu)
@@ -786,44 +894,179 @@ struct ReportComposerView<Map: View>: View {
                 .disabled(isManaged)
             }
 
-            // Description sits on its own line, flush-left with the icon.
-            if let description = feature.description {
-                Text(description)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(3)
-            }
+            // Description is deliberately omitted from the collapsed
+            // state — users see it inline inside the drawer (disabled
+            // field for Didn't See, placeholder for No Change). Keeping
+            // it out here avoids duplication and tightens the row.
 
-            if status == .changed {
-                let removedBinding = Binding<Bool>(
-                    get: { featureRemoved[feature.id] ?? false },
-                    set: { featureRemoved[feature.id] = $0 }
-                )
-                let isRemoved = removedBinding.wrappedValue
+            let isRemoved = featureRemoved[feature.id] ?? false
+            // Drawer is meaningful for Didn't See, No Change, and
+            // Changed. Not Present / managed features stay collapsed.
+            let drawerVisible = isExpanded && !isManaged && !isRemoved
 
-                if let options {
-                    Picker("New Status", selection: Binding(
-                        get: { featureChangeTypes[feature.id] ?? feature.type },
-                        set: { featureChangeTypes[feature.id] = $0 }
-                    )) {
-                        ForEach(options) { opt in
-                            Text(opt.displayName).tag(opt.rawValue)
+            if drawerVisible {
+                switch status {
+                case .unverified:
+                    // Didn't See: show the stored description read-only.
+                    // No comment editor, no photos — the user's assertion
+                    // is just "I didn't lay eyes on it."
+                    disabledDescriptionField(feature.description)
+                case .verified:
+                    // No Change: comment field pre-populated as a
+                    // placeholder with the current description, so the
+                    // user can either leave it or append context. Photos
+                    // are allowed.
+                    commentEditor(for: feature.id, placeholder: feature.description)
+                    featurePhotosEditor(key: feature.id)
+                case .changed:
+                    if let options {
+                        Picker("New Status", selection: Binding(
+                            get: { featureChangeTypes[feature.id] ?? feature.type },
+                            set: { featureChangeTypes[feature.id] = $0 }
+                        )) {
+                            ForEach(options) { opt in
+                                Text(opt.displayName).tag(opt.rawValue)
+                            }
                         }
+                        .pickerStyle(.segmented)
                     }
-                    .pickerStyle(.segmented)
-                    .disabled(isRemoved)
-                    .opacity(isRemoved ? 0.5 : 1)
+                    commentEditor(for: feature.id)
+                    featurePhotosEditor(key: feature.id)
                 }
-
-                commentEditor(for: feature.id)
-                    .disabled(isRemoved)
-                    .opacity(isRemoved ? 0.5 : 1)
-
-                Toggle("No longer present", isOn: removedBinding)
-                    .font(.footnote)
-                    .padding(.top, 8)
             }
         }
+        .animation(.easeInOut(duration: 0.2), value: expandedFeatureKey)
+    }
+
+    @ViewBuilder
+    private func disabledDescriptionField(_ description: String?) -> some View {
+        TextEditor(text: .constant(description ?? "No description."))
+            .scrollContentBackground(.hidden)
+            .padding(6)
+            .frame(minHeight: 60)
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .disabled(true)
+            .background(Color(uiColor: .secondarySystemFill), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    /// Reusable per-feature photo picker. Backed by `featurePhotos[key]`;
+    /// uploads happen eagerly through the same path as bulletin photos.
+    @ViewBuilder
+    private func featurePhotosEditor(key: String) -> some View {
+        let rows = featurePhotos[key] ?? []
+        let remaining = max(0, Composer.maxFeaturePhotos - rows.count)
+        VStack(alignment: .leading, spacing: 8) {
+            PhotosPicker(
+                selection: Binding(
+                    get: { photoPickerFeatureKey == key ? featurePickerItems : [] },
+                    set: { items in
+                        photoPickerFeatureKey = key
+                        featurePickerItems = items
+                    }
+                ),
+                maxSelectionCount: remaining,
+                matching: .images,
+                photoLibrary: .shared()
+            ) {
+                Label("Add Photos", systemImage: "photo.on.rectangle.angled")
+            }
+            .disabled(rows.count >= Composer.maxFeaturePhotos)
+
+            Text(rows.count >= Composer.maxFeaturePhotos
+                 ? "Maximum of \(Composer.maxFeaturePhotos) photos per feature."
+                 : "Up to \(Composer.maxFeaturePhotos) photos per feature.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            ForEach(rows) { photo in
+                featurePhotoRow(key: key, photo: photo)
+            }
+        }
+    }
+
+    /// Binding into `featurePhotos[key]` targeting a specific photo id.
+    /// Lets the shared `photoRow` layout reach into the nested dict the
+    /// same way it reaches into the top-level `photos` array.
+    private func featurePhotoBinding(key: String, photoId: UUID) -> Binding<DraftPhotoState>? {
+        guard let idx = featurePhotos[key]?.firstIndex(where: { $0.id == photoId }) else { return nil }
+        return Binding<DraftPhotoState>(
+            get: { featurePhotos[key]![idx] },
+            set: { newValue in
+                guard var list = featurePhotos[key], list.indices.contains(idx) else { return }
+                list[idx] = newValue
+                featurePhotos[key] = list
+            }
+        )
+    }
+
+    @ViewBuilder
+    private func featurePhotoRow(key: String, photo: DraftPhotoState) -> some View {
+        if let binding = featurePhotoBinding(key: key, photoId: photo.id) {
+            photoRow(
+                photo: binding,
+                onRemove: { removeFeaturePhoto(key: key, photoId: photo.id) },
+                captionRequired: false
+            )
+        }
+    }
+
+    private func toggleExpanded(_ key: String) {
+        if expandedFeatureKey == key {
+            expandedFeatureKey = nil
+        } else {
+            expandedFeatureKey = key
+        }
+    }
+
+    @MainActor
+    private func ingestFeaturePhotos(key: String, items: [PhotosPickerItem]) async {
+        var list = featurePhotos[key] ?? []
+        for item in items where list.count < Composer.maxFeaturePhotos {
+            guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
+            let photoId = UUID()
+            draftStore.writePhoto(id: photoId, data: data)
+            var draft = DraftPhotoState(id: photoId, data: data, caption: "")
+            if submissionQueue.isNetworkAvailable {
+                draft.isUploading = true
+            }
+            list.append(draft)
+            if submissionQueue.isNetworkAvailable {
+                Task { await uploadFeaturePhoto(key: key, draftId: photoId, data: data) }
+            }
+        }
+        featurePhotos[key] = list
+        featurePickerItems = []
+        photoPickerFeatureKey = nil
+    }
+
+    @MainActor
+    private func uploadFeaturePhoto(key: String, draftId: UUID, data: Data) async {
+        do {
+            let photo = try await BackroadStatus.shared.uploadDraftPhoto(data)
+            if var list = featurePhotos[key],
+               let idx = list.firstIndex(where: { $0.id == draftId }) {
+                list[idx].reference = photo.reference
+                list[idx].uploadError = nil
+                list[idx].isUploading = false
+                featurePhotos[key] = list
+            }
+        } catch {
+            BackroadStatusLog.composer.error("Feature photo \(draftId, privacy: .public) upload failed: \(error.localizedDescription, privacy: .public)")
+            if var list = featurePhotos[key],
+               let idx = list.firstIndex(where: { $0.id == draftId }) {
+                list[idx].uploadError = error.localizedDescription
+                list[idx].isUploading = false
+                featurePhotos[key] = list
+            }
+        }
+    }
+
+    private func removeFeaturePhoto(key: String, photoId: UUID) {
+        guard var list = featurePhotos[key] else { return }
+        list.removeAll { $0.id == photoId }
+        featurePhotos[key] = list
+        draftStore.removePhoto(id: photoId)
     }
 
     // MARK: Photos
@@ -869,7 +1112,7 @@ struct ReportComposerView<Map: View>: View {
         .disabled(photos.count >= Composer.maxPhotos)
     }
 
-    private func photoRow(photo: Binding<DraftPhotoState>) -> some View {
+    private func photoRow(photo: Binding<DraftPhotoState>, onRemove: (() -> Void)? = nil, captionRequired: Bool = true) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Group {
                 if let img = photo.wrappedValue.previewImage {
@@ -883,11 +1126,11 @@ struct ReportComposerView<Map: View>: View {
                         switch phase {
                         case .success(let img): img.resizable().scaledToFit()
                         case .failure:
-                            Rectangle().fill(Color(uiColor: .systemGray5))
+                            Rectangle().fill(Color(uiColor: .systemGroupedBackground))
                                 .frame(height: 120)
                                 .overlay(Image(systemName: "photo").foregroundStyle(.secondary))
                         case .empty:
-                            Rectangle().fill(Color(uiColor: .systemGray5))
+                            Rectangle().fill(Color(uiColor: .systemGroupedBackground))
                                 .frame(height: 120)
                                 .overlay(ProgressView())
                         @unknown default:
@@ -895,11 +1138,12 @@ struct ReportComposerView<Map: View>: View {
                         }
                     }
                 } else {
-                    Rectangle().fill(Color(uiColor: .systemGray5))
+                    Rectangle().fill(Color(uiColor: .systemGroupedBackground))
                         .frame(height: 120)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: 240)
+            .background(Color(uiColor: .systemGroupedBackground))
             .clipShape(RoundedRectangle(cornerRadius: 10))
             .overlay {
                 if photo.wrappedValue.isUploading {
@@ -910,9 +1154,13 @@ struct ReportComposerView<Map: View>: View {
                     .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
             }
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+            )
             .overlay(alignment: .topTrailing) {
                 Button {
-                    remove(photo.wrappedValue)
+                    if let onRemove { onRemove() } else { remove(photo.wrappedValue) }
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.title3)
@@ -944,7 +1192,7 @@ struct ReportComposerView<Map: View>: View {
                     .foregroundStyle(.orange)
             }
 
-            captionEditor(photo: photo)
+            captionEditor(photo: photo, captionRequired: captionRequired)
         }
     }
 
@@ -954,15 +1202,22 @@ struct ReportComposerView<Map: View>: View {
     /// change comment editor uses so the composer's inline text inputs
     /// share a visual language.
     @ViewBuilder
-    private func captionEditor(photo: Binding<DraftPhotoState>) -> some View {
+    private func captionEditor(photo: Binding<DraftPhotoState>, captionRequired: Bool = true) -> some View {
         let count = photo.wrappedValue.caption.count
-        let valid = Composer.captionRange.contains(count)
+        // Feature photos accept an empty caption (counter stays neutral
+        // while the user hasn't typed anything); bulletin photos still
+        // require 8+ chars and flash the counter red below the floor.
+        let valid: Bool = {
+            if captionRequired { return Composer.captionRange.contains(count) }
+            if count == 0 { return true }
+            return count <= Composer.captionRange.upperBound
+        }()
         let cappedBinding = Binding<String>(
             get: { photo.wrappedValue.caption },
             set: { photo.wrappedValue.caption = String($0.prefix(Composer.captionRange.upperBound)) }
         )
         VStack(alignment: .trailing, spacing: 4) {
-            TextField("Caption", text: cappedBinding, axis: .vertical)
+            TextField(captionRequired ? "Caption" : "Caption (optional)", text: cappedBinding, axis: .vertical)
                 .lineLimit(2...4)
                 .font(.footnote)
                 .padding(10)
@@ -1044,6 +1299,19 @@ struct ReportComposerView<Map: View>: View {
             photos[idx].uploadError = nil
             let id = photos[idx].id
             Task { await upload(draftId: id, data: data) }
+        }
+        // Feature photos go through the same eager-upload path; retry
+        // any that are sitting with bytes + no reference.
+        for (key, list) in featurePhotos {
+            var mutated = list
+            for i in mutated.indices where mutated[i].isPendingUpload || mutated[i].uploadError != nil {
+                guard let data = mutated[i].data else { continue }
+                mutated[i].isUploading = true
+                mutated[i].uploadError = nil
+                let id = mutated[i].id
+                Task { await uploadFeaturePhoto(key: key, draftId: id, data: data) }
+            }
+            featurePhotos[key] = mutated
         }
     }
 
@@ -1512,6 +1780,7 @@ struct ReportComposerView<Map: View>: View {
         let createdFeatures: [CreatedFeature]
         let vehicles: [VehicleCategory]
         let photos: [DraftPhotoMeta]
+        let featurePhotos: [String: [DraftPhotoMeta]]
         let roadName: String
     }
 
@@ -1530,6 +1799,7 @@ struct ReportComposerView<Map: View>: View {
             createdFeatures: createdFeatures,
             vehicles: vehicles,
             photos: photoMetas,
+            featurePhotos: featurePhotoMetas,
             roadName: roadName
         )
     }
@@ -1539,6 +1809,15 @@ struct ReportComposerView<Map: View>: View {
     /// at pick time, not on every keystroke.
     private var photoMetas: [DraftPhotoMeta] {
         photos.map { DraftPhotoMeta(id: $0.id, caption: $0.caption, reference: $0.reference) }
+    }
+
+    /// Feature-photo metadata keyed by feature key. Same shape as
+    /// `photoMetas` — the bytes live in the shared `DraftPhotos/` dir,
+    /// so only the record needs to go into the draft JSON.
+    private var featurePhotoMetas: [String: [DraftPhotoMeta]] {
+        featurePhotos.mapValues { list in
+            list.map { DraftPhotoMeta(id: $0.id, caption: $0.caption, reference: $0.reference) }
+        }
     }
 
     private func buildDraftSnapshot() -> Draft {
@@ -1562,6 +1841,7 @@ struct ReportComposerView<Map: View>: View {
             createdFeatures: createdFeatures,
             vehicles: vehicles,
             photos: photoMetas,
+            featurePhotos: featurePhotoMetas,
             cachedRoad: cachedRoadDetail
         )
     }
@@ -1624,18 +1904,69 @@ struct ReportComposerView<Map: View>: View {
     @MainActor
     private func seedFeatureUpdatesFromBulletin(_ updates: [BulletinFeatureUpdate]) {
         for u in updates {
+            // A bulletin can legally reference a feature that the server
+            // has since removed from the live road (because this very
+            // bulletin's `removed=true` was applied). Synthesize a
+            // RoadFeatureDetail from the update so the row still appears
+            // in the Removed state when the user edits.
+            if u.removed, let fid = u.featureId,
+               !discoveredFeatures.contains(where: { $0.id == fid }) {
+                let synthesized = RoadFeatureDetail(
+                    id: fid,
+                    type: u.previousType,
+                    displayName: u.previousType.replacingOccurrences(of: "_", with: " ").capitalized,
+                    description: u.previousDescription,
+                    position: u.position,
+                    photos: []
+                )
+                discoveredFeatures.append(synthesized)
+            }
+
+            // Round-trip feature photos as already-uploaded rows (no local
+            // bytes, reference only — same shape as edit-mode bulletin
+            // photos). Removed updates intentionally drop their photos
+            // since the server does too. Created-feature photos are
+            // seeded under the featureId the server promoted them to.
+            if let key = u.featureId, !u.removed, !u.photos.isEmpty {
+                featurePhotos[key] = u.photos.map { photo in
+                    DraftPhotoState(
+                        id: UUID(),
+                        data: nil,
+                        caption: photo.caption,
+                        reference: photo.reference,
+                        uploadError: nil,
+                        isUploading: false
+                    )
+                }
+            }
             if u.created {
-                // A `created: true` report that the server accepted now
-                // lives on the road as a real PathFeature — so it also
-                // shows up in `discoveredFeatures`. Mirroring the web
-                // composer, mark it Verified there rather than re-adding
-                // it to `createdFeatures`: the user already created it in
-                // the original submission, and `buildFeatureUpdates()`
-                // will skip verified rows (same type, no changes).
-                // A nil `featureId` on a `created` entry means the live
-                // feature has since been deleted — nothing to verify,
-                // so we drop the row entirely.
-                if let fid = u.featureId {
+                // Rebuild the submission's "new feature" row verbatim
+                // so the user sees their creation as a CreatedFeature
+                // (with the New badge + inline comment + photos), not
+                // as a verified-no-change discovered feature. Hide the
+                // promoted live PathFeature from `discoveredFeatures`
+                // so it doesn't double up.
+                if let fid = u.featureId,
+                   let creatable = CreatableFeatureType(rawValue: u.finalType) {
+                    let created = CreatedFeature(
+                        type: creatable,
+                        position: u.position,
+                        comment: u.comment?.isEmpty == false ? u.comment : nil,
+                        promotedFeatureId: fid
+                    )
+                    createdFeatures.append(created)
+                    editCreatedFeatureIds.insert(fid)
+                    // Move any photos keyed by the live feature id into
+                    // the created-feature's own key so the UI finds them.
+                    if let moved = featurePhotos[fid] {
+                        featurePhotos[created.id.uuidString] = moved
+                        featurePhotos.removeValue(forKey: fid)
+                    }
+                } else if let fid = u.featureId {
+                    // Type isn't user-creatable (shouldn't happen in
+                    // practice — the Add Feature sheet only emits
+                    // CreatableFeatureType values). Fall back to the
+                    // old verified-row behavior so we don't lose it.
                     featureStatuses[fid] = .verified
                 }
             } else if let fid = u.featureId {
@@ -1747,6 +2078,23 @@ struct ReportComposerView<Map: View>: View {
                 isUploading: false
             )
         }
+        featurePhotos = draft.featurePhotos.reduce(into: [String: [DraftPhotoState]]()) { acc, pair in
+            let rows = pair.value.compactMap { meta -> DraftPhotoState? in
+                guard let data = draftStore.readPhoto(id: meta.id) else {
+                    BackroadStatusLog.composer.notice("Draft feature photo \(meta.id, privacy: .public) bytes missing on disk, dropping row")
+                    return nil
+                }
+                return DraftPhotoState(
+                    id: meta.id,
+                    data: data,
+                    caption: meta.caption,
+                    reference: meta.reference,
+                    uploadError: nil,
+                    isUploading: false
+                )
+            }
+            if !rows.isEmpty { acc[pair.key] = rows }
+        }
         draftActive = true
         // Replay the cached road detail so the map / slider / features list
         // work immediately, before the live API fetch (which may fail offline).
@@ -1803,10 +2151,29 @@ struct ReportComposerView<Map: View>: View {
         // the bytes are always present (create mode); a `reference` is
         // set iff the eager upload already succeeded. The queue uploads
         // any remaining bytes before calling createBulletin.
-        let pendingPhotos: [PendingPhoto] = photos.compactMap { p in
+        var pendingPhotos: [PendingPhoto] = photos.compactMap { p in
             let caption = p.caption.trimmingCharacters(in: .whitespaces)
             guard !caption.isEmpty, let data = p.data else { return nil }
             return PendingPhoto(id: p.id, data: data, caption: caption, reference: p.reference)
+        }
+        // Feature-level photos join the same queue, each tagged with the
+        // target feature's clientFeatureKey (discovered feature id or
+        // created feature's UUID string). Feature photo captions are
+        // optional, so we allow empty captions here.
+        let featureUpdates = buildFeatureUpdates()
+        for update in featureUpdates {
+            guard let key = update.clientFeatureKey,
+                  let rows = featurePhotos[key] else { continue }
+            for row in rows {
+                guard let data = row.data else { continue } // edit-mode re-uploads already have refs
+                pendingPhotos.append(PendingPhoto(
+                    id: row.id,
+                    data: data,
+                    caption: row.caption.trimmingCharacters(in: .whitespaces),
+                    reference: row.reference,
+                    featureKey: key
+                ))
+            }
         }
         let input = CreateBulletinInput(
             pathId: roadId,
@@ -1817,7 +2184,7 @@ struct ReportComposerView<Map: View>: View {
             photos: [],
             conditionRatings: ratings,
             vehicles: vehicles.map { VehicleInput(category: $0.rawValue) },
-            featureUpdates: buildFeatureUpdates(),
+            featureUpdates: featureUpdates,
             clientSubmissionId: clientSubmissionId
         )
 
@@ -1999,7 +2366,17 @@ struct ReportComposerView<Map: View>: View {
             // for them, even if a stale draft carried a non-unverified status.
             if FeatureIcon.isManaged(feature.type) { return nil }
             let status = featureStatuses[feature.id] ?? .unverified
-            switch status {
+            let featurePhotoInputs = photoInputs(forFeatureKey: feature.id)
+            let hasFeaturePhotos = !featurePhotoInputs.isEmpty
+                || featurePhotos[feature.id]?.isEmpty == false
+            // If the user attached photos while the dropdown was still
+            // Didn't See, promote to No Change so the submission actually
+            // carries the photos (an unverified entry is dropped below).
+            let effectiveStatus: FeatureStatus = {
+                if status == .unverified && hasFeaturePhotos { return .verified }
+                return status
+            }()
+            switch effectiveStatus {
             case .unverified:
                 return nil
             case .verified:
@@ -2007,7 +2384,9 @@ struct ReportComposerView<Map: View>: View {
                     featureId: feature.id,
                     finalType: feature.type,
                     removed: false,
-                    created: false
+                    created: false,
+                    photos: featurePhotoInputs.isEmpty ? nil : featurePhotoInputs,
+                    clientFeatureKey: feature.id
                 )
             case .changed:
                 // If the type has no transition options (impasse, warning, …),
@@ -2023,21 +2402,69 @@ struct ReportComposerView<Map: View>: View {
                     finalType: finalType,
                     comment: trimmed.isEmpty ? nil : trimmed,
                     removed: removed,
-                    created: false
+                    created: false,
+                    // Server drops photos on removed updates — skip the
+                    // payload entirely rather than send bytes it ignores.
+                    photos: (removed || featurePhotoInputs.isEmpty) ? nil : featurePhotoInputs,
+                    clientFeatureKey: removed ? nil : feature.id
                 )
             }
         }
         updates.append(contentsOf: createdFeatures.map { feature in
-            FeatureUpdateInput(
+            let createdPhotos = photoInputs(forFeatureKey: feature.id.uuidString)
+            // Edit-mode rehydrations of a previously-created feature
+            // already exist on the server. Emit them as existing-feature
+            // updates (created=false, featureId=live id, position omitted)
+            // so the server doesn't trip the "feature already exists"
+            // guard. Fresh-create rows stay created=true.
+            if let liveId = feature.promotedFeatureId {
+                return FeatureUpdateInput(
+                    featureId: liveId,
+                    finalType: feature.type.rawValue,
+                    comment: feature.comment,
+                    removed: false,
+                    created: false,
+                    position: nil,
+                    photos: createdPhotos.isEmpty ? nil : createdPhotos,
+                    clientFeatureKey: feature.id.uuidString
+                )
+            }
+            return FeatureUpdateInput(
                 featureId: nil,
                 finalType: feature.type.rawValue,
                 comment: feature.comment,
                 removed: false,
                 created: true,
-                position: feature.position
+                position: feature.position,
+                photos: createdPhotos.isEmpty ? nil : createdPhotos,
+                clientFeatureKey: feature.id.uuidString
             )
         })
         return updates
+    }
+
+    /// PhotoInput[] for a given feature key, dropping rows that are still
+    /// pending upload (no reference yet). Callers upstream gate Submit on
+    /// `allFeaturePhotosReferenced` so this shouldn't silently drop
+    /// anything the user intends to submit.
+    private func photoInputs(forFeatureKey key: String) -> [PhotoInput] {
+        (featurePhotos[key] ?? []).compactMap { photo in
+            guard let ref = photo.reference else { return nil }
+            let caption = photo.caption.trimmingCharacters(in: .whitespacesAndNewlines)
+            return PhotoInput(reference: ref, caption: caption)
+        }
+    }
+
+    /// True when every feature photo the composer is holding has made it
+    /// up to the server. Blocks Submit while any eager upload is still in
+    /// flight or has failed (reference missing but data present).
+    private var allFeaturePhotosReferenced: Bool {
+        for (_, list) in featurePhotos {
+            for photo in list where photo.reference == nil && photo.data != nil {
+                return false
+            }
+        }
+        return true
     }
 
     // MARK: Helpers
@@ -2130,11 +2557,12 @@ struct ReportComposerView<Map: View>: View {
     /// Settings-style forms) with a lightweight placeholder overlay since
     /// TextEditor has no built-in prompt.
     @ViewBuilder
-    private func commentEditor(for featureId: String) -> some View {
+    private func commentEditor(for featureId: String, placeholder: String? = nil) -> some View {
         let binding = Binding<String>(
             get: { featureChangeComments[featureId] ?? "" },
             set: { featureChangeComments[featureId] = String($0.prefix(200)) }
         )
+        let prompt = (placeholder?.isEmpty == false) ? placeholder! : "Comment (optional)"
         ZStack(alignment: .topLeading) {
             TextEditor(text: binding)
                 .scrollContentBackground(.hidden)
@@ -2142,7 +2570,7 @@ struct ReportComposerView<Map: View>: View {
                 .frame(minHeight: 84) // ~3 lines of .footnote + padding
                 .font(.footnote)
             if binding.wrappedValue.isEmpty {
-                Text("Comment (optional)")
+                Text(prompt)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 12)
@@ -2156,19 +2584,22 @@ struct ReportComposerView<Map: View>: View {
     /// Shared title line for feature rows: bold name, optional "@ X.X km"
     /// distance tag, and an optional badge (e.g. "New" for created features).
     @ViewBuilder
-    private func featureTitleLine(name: String, position: [Double], badge: String? = nil, badgeColor: Color = .accentColor) -> some View {
+    private func featureTitleLine(name: String, position: [Double], badge: String? = nil, badgeColor: Color = .accentColor, strikethrough: Bool = false) -> some View {
         HStack(spacing: 6) {
             Text(name)
                 .font(.callout)
                 .fontWeight(.semibold)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
+                .strikethrough(strikethrough, color: .secondary)
+                .foregroundStyle(strikethrough ? Color.secondary : Color.primary)
             if let distance = featureDistanceLabel(position: position) {
                 Text(distance)
                     .font(.system(size: 14))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .fixedSize()
+                    .strikethrough(strikethrough, color: .secondary)
             }
             if let badge {
                 Text(badge)
@@ -2251,6 +2682,7 @@ enum Composer {
     static let marginSteps: CGFloat = 2
     static let jumpFraction: CGFloat = 0.10
     static let maxPhotos = 8
+    static let maxFeaturePhotos = 3
     static let maxVehicles = 3
     static let captionRange = 8...200
 }

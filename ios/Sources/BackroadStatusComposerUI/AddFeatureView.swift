@@ -44,12 +44,34 @@ struct CreatedFeature: Identifiable, Equatable, Codable {
     /// `[lon, lat]`. Always snapped to a vertex in the road's coordinate array.
     var position: [Double]
     var comment: String?
+    /// Live `PathFeature.id` the server assigned when the originating
+    /// bulletin promoted this created feature. Non-nil only when the
+    /// composer is editing a prior bulletin — the row still renders as
+    /// a "New" entry so the user sees their original authoring intent,
+    /// but Save (PUT) emits it as an existing-feature update so the
+    /// server doesn't reject it as a duplicate create.
+    var promotedFeatureId: String?
 
-    init(id: UUID = UUID(), type: CreatableFeatureType, position: [Double], comment: String? = nil) {
+    init(id: UUID = UUID(), type: CreatableFeatureType, position: [Double], comment: String? = nil, promotedFeatureId: String? = nil) {
         self.id = id
         self.type = type
         self.position = position
         self.comment = comment
+        self.promotedFeatureId = promotedFeatureId
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, type, position, comment, promotedFeatureId
+    }
+
+    /// Tolerates drafts written before `promotedFeatureId` existed.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(UUID.self, forKey: .id)
+        self.type = try c.decode(CreatableFeatureType.self, forKey: .type)
+        self.position = try c.decode([Double].self, forKey: .position)
+        self.comment = try c.decodeIfPresent(String.self, forKey: .comment)
+        self.promotedFeatureId = try c.decodeIfPresent(String.self, forKey: .promotedFeatureId)
     }
 }
 
@@ -78,9 +100,7 @@ struct AddFeatureView<Map: View>: View {
     /// `[lon, lat]` of the dropped marker, already snapped to the nearest
     /// road vertex. Nil until the user taps the map.
     @State private var markerPosition: [Double]?
-    @State private var comment: String = ""
     @State private var errorMessage: String?
-    @FocusState private var commentFocused: Bool
 
     /// Shared driver installs the focused-path overlay + distance markers,
     /// and diff-pushes feature pins on the picker map. Same class the main
@@ -134,19 +154,6 @@ struct AddFeatureView<Map: View>: View {
                          : "Tap the map to drop a marker. It snaps to the nearest point on the road.")
                 }
 
-                Section {
-                    TextField("Describe the feature…", text: $comment, axis: .vertical)
-                        .lineLimit(2...4)
-                        .focused($commentFocused)
-                        .onChange(of: comment) { new in
-                            if new.count > 200 { comment = String(new.prefix(200)) }
-                        }
-                } header: {
-                    Text("Comment (Optional)")
-                } footer: {
-                    Text("Maximum 200 characters.")
-                }
-
                 if let err = errorMessage {
                     Section {
                         Text(err).foregroundStyle(.red)
@@ -183,6 +190,11 @@ struct AddFeatureView<Map: View>: View {
                 mapDriver?.attach(provider: provider, pathId: pathId)
                 mapDriver?.updateCoordinates(roadCoordinates, conditions: roadConditions)
                 mapDriver?.updateCreatedFeatureMarkers(allPickerMarkers)
+
+                // Match the main composer map — show the native
+                // user-location puck so the user can tell where they
+                // are while placing the feature.
+                provider.setUserLocationEnabled(true)
 
                 // Picker-specific: tap drops a pin snapped to the nearest
                 // road vertex. Composer's driver doesn't consume taps,
@@ -249,12 +261,9 @@ struct AddFeatureView<Map: View>: View {
 
     private func save() {
         guard let type = selectedType, let position = markerPosition else { return }
-        let trimmed = comment.trimmingCharacters(in: .whitespacesAndNewlines)
-        onSave(CreatedFeature(
-            type: type,
-            position: position,
-            comment: trimmed.isEmpty ? nil : trimmed
-        ))
+        // Comment is now entered in the composer's expanded accordion
+        // after save, not in this sheet.
+        onSave(CreatedFeature(type: type, position: position, comment: nil))
         dismiss()
     }
 

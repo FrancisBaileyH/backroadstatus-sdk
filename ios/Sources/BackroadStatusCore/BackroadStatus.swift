@@ -579,7 +579,10 @@ public struct CreateBulletinInput: Codable, Sendable {
     public var photos: [PhotoInput]
     public let conditionRatings: [ConditionRatingInput]
     public let vehicles: [VehicleInput]
-    public let featureUpdates: [FeatureUpdateInput]
+    /// `var` so the submission queue can fill in resolved photo
+    /// references on individual entries' `photos` arrays after a
+    /// staged offline upload — same reasoning as `photos` above.
+    public var featureUpdates: [FeatureUpdateInput]
     /// Idempotency key — the server dedupes `(ownerId, clientSubmissionId)`
     /// so retries from an offline queue never create duplicate bulletins.
     /// Defaults to a freshly-minted UUID per submission; override only when
@@ -660,7 +663,14 @@ public struct FeatureUpdateInput: Codable, Sendable {
     /// non-nil so older servers that don't understand the field aren't
     /// forced to parse an empty array.
     public var photos: [PhotoInput]?
-    public init(featureId: String?, finalType: String, comment: String? = nil, removed: Bool = false, created: Bool = false, position: [Double]? = nil, photos: [PhotoInput]? = nil) {
+    /// Client-only key used by `SubmissionQueue` to route uploaded photo
+    /// references back into this update's `photos` array after a staged
+    /// (potentially offline) upload. Never sent to the server — the
+    /// custom `encode(to:)` strips it before serialization. Stable across
+    /// an entry's queue lifetime so retries on relaunch still line up.
+    public var clientFeatureKey: String?
+
+    public init(featureId: String?, finalType: String, comment: String? = nil, removed: Bool = false, created: Bool = false, position: [Double]? = nil, photos: [PhotoInput]? = nil, clientFeatureKey: String? = nil) {
         self.featureId = featureId
         self.finalType = finalType
         self.comment = comment
@@ -668,6 +678,41 @@ public struct FeatureUpdateInput: Codable, Sendable {
         self.created = created
         self.position = position
         self.photos = photos
+        self.clientFeatureKey = clientFeatureKey
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case featureId, finalType, comment, removed, created, position, photos, clientFeatureKey
+    }
+
+    /// Encodes everything *except* `clientFeatureKey` — the server's
+    /// schema doesn't know about that field, and some server validators
+    /// reject unknown keys outright. Kept out of the wire payload so the
+    /// field is a pure client-side routing hint.
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(featureId, forKey: .featureId)
+        try c.encode(finalType, forKey: .finalType)
+        try c.encodeIfPresent(comment, forKey: .comment)
+        try c.encode(removed, forKey: .removed)
+        try c.encode(created, forKey: .created)
+        try c.encodeIfPresent(position, forKey: .position)
+        try c.encodeIfPresent(photos, forKey: .photos)
+    }
+
+    /// Full decode so the on-disk queue entry round-trips including the
+    /// routing key — the queue stores `StoredSubmission` as JSON and
+    /// needs to recover `clientFeatureKey` on relaunch.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        featureId = try c.decodeIfPresent(String.self, forKey: .featureId)
+        finalType = try c.decode(String.self, forKey: .finalType)
+        comment = try c.decodeIfPresent(String.self, forKey: .comment)
+        removed = try c.decodeIfPresent(Bool.self, forKey: .removed) ?? false
+        created = try c.decodeIfPresent(Bool.self, forKey: .created) ?? false
+        position = try c.decodeIfPresent([Double].self, forKey: .position)
+        photos = try c.decodeIfPresent([PhotoInput].self, forKey: .photos)
+        clientFeatureKey = try c.decodeIfPresent(String.self, forKey: .clientFeatureKey)
     }
 }
 

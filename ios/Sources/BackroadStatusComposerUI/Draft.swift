@@ -52,6 +52,11 @@ struct Draft: Codable {
     /// upload reference once the server has it.
     var photos: [DraftPhotoMeta]
 
+    /// Photos attached to individual features. Keys are discovered
+    /// feature ids or created features' `id.uuidString`. Bytes live in
+    /// the same `DraftPhotos/<id>.jpg` sidecar as road-level photos.
+    var featurePhotos: [String: [DraftPhotoMeta]]
+
     /// Snapshot of the road detail at the time the draft was last saved.
     /// Lets the composer render the map and populate the condition slider
     /// without hitting `/paths/{id}` — critical for offline resume where
@@ -83,6 +88,7 @@ struct Draft: Codable {
         self.createdFeatures = try c.decode([CreatedFeature].self, forKey: .createdFeatures)
         self.vehicles = try c.decodeIfPresent([VehicleCategory].self, forKey: .vehicles) ?? []
         self.photos = try c.decodeIfPresent([DraftPhotoMeta].self, forKey: .photos) ?? []
+        self.featurePhotos = try c.decodeIfPresent([String: [DraftPhotoMeta]].self, forKey: .featurePhotos) ?? [:]
         self.cachedRoad = try c.decodeIfPresent(RoadDetail.self, forKey: .cachedRoad)
     }
 
@@ -106,6 +112,7 @@ struct Draft: Codable {
         createdFeatures: [CreatedFeature],
         vehicles: [VehicleCategory],
         photos: [DraftPhotoMeta],
+        featurePhotos: [String: [DraftPhotoMeta]] = [:],
         cachedRoad: RoadDetail?
     ) {
         self.id = id
@@ -127,6 +134,7 @@ struct Draft: Codable {
         self.createdFeatures = createdFeatures
         self.vehicles = vehicles
         self.photos = photos
+        self.featurePhotos = featurePhotos
         self.cachedRoad = cachedRoad
     }
 }
@@ -193,13 +201,17 @@ public final class DraftStore: ObservableObject {
 
     /// Discards a single draft and its referenced photo bytes.
     func discard(id: UUID) {
-        let gonePhotos = drafts.first(where: { $0.id == id })?.photos.map(\.id) ?? []
+        let discarded = drafts.first(where: { $0.id == id })
+        let gonePhotos = (discarded?.photos.map(\.id) ?? [])
+            + (discarded?.featurePhotos.values.flatMap { $0.map(\.id) } ?? [])
         try? FileManager.default.removeItem(at: fileURL(for: id))
         drafts.removeAll { $0.id == id }
         // Only remove photo bytes if no surviving draft still references
         // them (shouldn't happen under current rules — photo ids are draft-
         // local — but belt and suspenders in case a future caller shares).
-        let stillReferenced = Set(drafts.flatMap { $0.photos.map(\.id) })
+        let stillReferenced = Set(drafts.flatMap { draft in
+            draft.photos.map(\.id) + draft.featurePhotos.values.flatMap { $0.map(\.id) }
+        })
         for pid in gonePhotos where !stillReferenced.contains(pid) {
             removePhoto(id: pid)
         }
@@ -250,7 +262,9 @@ public final class DraftStore: ObservableObject {
     /// taken across every draft: a photo id is kept if *any* draft uses it.
     func pruneOrphanPhotos(extraKeep: Set<UUID> = []) {
         let dir = Self.photosDirectory()
-        let referenced = Set(drafts.flatMap { $0.photos.map(\.id) }).union(extraKeep)
+        let referenced = Set(drafts.flatMap { draft in
+            draft.photos.map(\.id) + draft.featurePhotos.values.flatMap { $0.map(\.id) }
+        }).union(extraKeep)
         guard let contents = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
         for url in contents {
             let stem = url.deletingPathExtension().lastPathComponent

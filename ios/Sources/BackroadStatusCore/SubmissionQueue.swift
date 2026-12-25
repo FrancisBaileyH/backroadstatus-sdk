@@ -60,12 +60,18 @@ public struct PendingPhoto: Identifiable, Sendable {
     public var data: Data
     public var caption: String
     public var reference: String?
+    /// Nil → bulletin-level photo (lands in `CreateBulletinInput.photos`).
+    /// Non-nil → feature-level photo; the matching `FeatureUpdateInput`
+    /// must have the same `clientFeatureKey` so the queue can route the
+    /// uploaded reference into its `photos` array at submit time.
+    public var featureKey: String?
 
-    public init(id: UUID = UUID(), data: Data, caption: String, reference: String? = nil) {
+    public init(id: UUID = UUID(), data: Data, caption: String, reference: String? = nil, featureKey: String? = nil) {
         self.id = id
         self.data = data
         self.caption = caption
         self.reference = reference
+        self.featureKey = featureKey
     }
 }
 
@@ -141,7 +147,7 @@ public final class SubmissionQueue: ObservableObject {
         let entry = StoredSubmission(
             id: UUID(),
             input: input,
-            queuedPhotos: photos.map { QueuedPhoto(id: $0.id, caption: $0.caption, reference: $0.reference) },
+            queuedPhotos: photos.map { QueuedPhoto(id: $0.id, caption: $0.caption, reference: $0.reference, featureKey: $0.featureKey) },
             roadName: roadName,
             createdAt: Date(),
             lastError: nil,
@@ -317,10 +323,39 @@ public final class SubmissionQueue: ObservableObject {
             }
         }
 
-        // Stage 2: all photos have references; build the final photos list
-        // on the bulletin input and submit.
-        updated.input.photos = updated.queuedPhotos.map {
-            PhotoInput(reference: $0.reference ?? "", caption: $0.caption)
+        // Stage 2: all photos have references. Split them between the
+        // bulletin-level `photos` array and each featureUpdate's own
+        // `photos` array using the queued photo's `featureKey` as the
+        // routing hint.
+        var bulletinPhotos: [PhotoInput] = []
+        var featurePhotos: [String: [PhotoInput]] = [:]
+        for photo in updated.queuedPhotos {
+            let input = PhotoInput(reference: photo.reference ?? "", caption: photo.caption)
+            if let key = photo.featureKey {
+                featurePhotos[key, default: []].append(input)
+            } else {
+                bulletinPhotos.append(input)
+            }
+        }
+        updated.input.photos = bulletinPhotos
+        if !featurePhotos.isEmpty {
+            // Walk featureUpdates and attach matching photos by
+            // clientFeatureKey. Entries without a matching bucket keep
+            // whatever `photos` the composer set at submit time.
+            var merged = updated.input.featureUpdates
+            for i in merged.indices {
+                guard let key = merged[i].clientFeatureKey,
+                      let list = featurePhotos.removeValue(forKey: key) else { continue }
+                merged[i].photos = list
+            }
+            updated.input.featureUpdates = merged
+            if !featurePhotos.isEmpty {
+                // Queued photos pointed at a featureUpdate that isn't in
+                // the submission any more — e.g. the composer edited the
+                // entry and dropped that feature. Log and ignore; the
+                // bulletin can still land without them.
+                BackroadStatusLog.queue.notice("attempt() entry=\(entry.id, privacy: .public) \(featurePhotos.count, privacy: .public) orphaned feature photo bucket(s); dropping")
+            }
         }
 
         BackroadStatusLog.queue.notice("attempt() entry=\(entry.id, privacy: .public) calling createBulletin photos=\(updated.input.photos.count, privacy: .public) ratings=\(updated.input.conditionRatings.count, privacy: .public) featureUpdates=\(updated.input.featureUpdates.count, privacy: .public)")
@@ -541,9 +576,16 @@ struct StoredSubmission: Codable {
     /// the exact state the user submitted.
     var draftSnapshot: Data?
 
+    /// Parallel to `input.featureUpdates`: each slot is the matching
+    /// update's `clientFeatureKey`. `FeatureUpdateInput.encode(to:)`
+    /// deliberately strips that field so it never reaches the server,
+    /// which also means it wouldn't survive the round-trip to disk.
+    /// Snapshotting here keeps the routing hint available on retry.
+    var featureUpdateKeys: [String?]
+
     /// Tolerates legacy on-disk entries that predate `state` /
-    /// `draftSnapshot` — decode treats both as sensible defaults rather
-    /// than refusing the whole file.
+    /// `draftSnapshot` / `featureUpdateKeys` — decode treats all three as
+    /// sensible defaults rather than refusing the whole file.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.id = try c.decode(UUID.self, forKey: .id)
@@ -554,6 +596,18 @@ struct StoredSubmission: Codable {
         self.lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
         self.state = try c.decodeIfPresent(SubmissionState.self, forKey: .state) ?? .queued
         self.draftSnapshot = try c.decodeIfPresent(Data.self, forKey: .draftSnapshot)
+        let keys = try c.decodeIfPresent([String?].self, forKey: .featureUpdateKeys)
+        self.featureUpdateKeys = keys ?? Array(repeating: nil, count: input.featureUpdates.count)
+        // Rehydrate clientFeatureKey onto each featureUpdate so
+        // downstream code (stage-2 routing, `takeForEdit`) sees the
+        // same shape it would have had before the write.
+        if self.featureUpdateKeys.count == self.input.featureUpdates.count {
+            var merged = self.input.featureUpdates
+            for i in merged.indices {
+                merged[i].clientFeatureKey = self.featureUpdateKeys[i]
+            }
+            self.input.featureUpdates = merged
+        }
     }
 
     init(
@@ -574,6 +628,7 @@ struct StoredSubmission: Codable {
         self.lastError = lastError
         self.state = state
         self.draftSnapshot = draftSnapshot
+        self.featureUpdateKeys = input.featureUpdates.map { $0.clientFeatureKey }
     }
 }
 
@@ -584,4 +639,28 @@ struct QueuedPhoto: Codable {
     let id: UUID
     var caption: String
     var reference: String?
+    /// Nil → bulletin-level photo. Non-nil → routes into
+    /// `input.featureUpdates[i].photos` where `clientFeatureKey` matches.
+    var featureKey: String?
+
+    init(id: UUID, caption: String, reference: String? = nil, featureKey: String? = nil) {
+        self.id = id
+        self.caption = caption
+        self.reference = reference
+        self.featureKey = featureKey
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, caption, reference, featureKey
+    }
+
+    /// Tolerates legacy on-disk entries written before `featureKey`
+    /// existed — treats the absence as a bulletin-level photo.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(UUID.self, forKey: .id)
+        self.caption = try c.decode(String.self, forKey: .caption)
+        self.reference = try c.decodeIfPresent(String.self, forKey: .reference)
+        self.featureKey = try c.decodeIfPresent(String.self, forKey: .featureKey)
+    }
 }

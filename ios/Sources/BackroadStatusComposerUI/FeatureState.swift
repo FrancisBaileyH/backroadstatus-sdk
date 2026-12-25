@@ -55,9 +55,53 @@ public enum FeatureStatus: String, CaseIterable, Identifiable, Sendable, Codable
 
     public var displayName: String {
         switch self {
-        case .unverified: return "Unverified"
-        case .verified:   return "Verified"
+        case .unverified: return "Didn't See"
+        case .verified:   return "No Change"
         case .changed:    return "Changed"
+        }
+    }
+}
+
+/// UI-facing dropdown choice for a discovered feature. Four entries map
+/// onto the 3-case `FeatureStatus` + `featureRemoved` flag so the data
+/// model doesn't have to grow a fourth case — "Not Present" is just
+/// Changed-with-removed-true.
+public enum FeaturePickerOption: String, CaseIterable, Identifiable, Sendable {
+    case didntSee
+    case noChange
+    case changed
+    case notPresent
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .didntSee:   return "Didn't See"
+        case .noChange:   return "No Change"
+        case .changed:    return "Changed"
+        case .notPresent: return "Not Present"
+        }
+    }
+
+    /// Derives the user's current dropdown selection from the stored
+    /// `(status, removed)` pair. Changed + removed = Not Present;
+    /// anything else maps 1:1 off `status`.
+    public static func from(status: FeatureStatus, removed: Bool) -> FeaturePickerOption {
+        switch status {
+        case .unverified: return .didntSee
+        case .verified:   return .noChange
+        case .changed:    return removed ? .notPresent : .changed
+        }
+    }
+
+    /// Resolves a dropdown pick into the data-model pair the composer
+    /// writes to `featureStatuses` / `featureRemoved`.
+    public var storage: (status: FeatureStatus, removed: Bool) {
+        switch self {
+        case .didntSee:   return (.unverified, false)
+        case .noChange:   return (.verified, false)
+        case .changed:    return (.changed, false)
+        case .notPresent: return (.changed, true)
         }
     }
 }
