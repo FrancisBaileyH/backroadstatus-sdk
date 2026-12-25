@@ -89,6 +89,11 @@ data class RoadFeatureDetail(
     val description: String? = null,
     /** `[lon, lat]`. */
     val position: List<Double>,
+    /**
+     * Photos attached to the feature. First entry is the one promoted
+     * from the latest bulletin's featureUpdate; up to 3 total.
+     */
+    val photos: List<BulletinPhoto> = emptyList(),
 )
 
 @Serializable
@@ -143,6 +148,12 @@ data class BulletinFeatureUpdate(
     val comment: String? = null,
     val removed: Boolean = false,
     val created: Boolean = false,
+    /**
+     * Photos the user attached to this feature update. Up to 3. Shape
+     * mirrors [BulletinPhoto] — reference + thumbnail + caption, with
+     * an optional EXIF location. Empty when the user didn't attach any.
+     */
+    val photos: List<BulletinPhoto> = emptyList(),
 )
 
 /**
@@ -193,6 +204,17 @@ data class BulletinPage(
 data class BulletinConditionRating(
     val point: List<Double>,
     val condition: String,
+    /**
+     * Distance along the road where the condition segment this entry
+     * anchors begins, in metres. Optional on the wire so older server
+     * versions that don't yet return the field decode without failure.
+     */
+    val startMeters: Double? = null,
+    /**
+     * Distance along the road where the condition segment ends. Null on
+     * servers that don't expose per-segment distances.
+     */
+    val endMeters: Double? = null,
 )
 
 @Serializable
@@ -242,6 +264,13 @@ data class FeatureUpdateInput(
     val removed: Boolean = false,
     val created: Boolean = false,
     val position: List<Double>? = null,
+    /**
+     * Photos to attach to this feature update, up to 3. Each reference
+     * must have been returned by `POST /draft/upload`. Encoded only when
+     * non-null so older servers that don't understand the field aren't
+     * forced to parse an empty array.
+     */
+    val photos: List<PhotoInput>? = null,
 )
 
 /**

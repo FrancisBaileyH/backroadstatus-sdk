@@ -31,6 +31,13 @@ struct ReportComposerView<Map: View>: View {
     /// entry back as-is. Nil for fresh-create flows.
     let onRevert: (() -> Void)?
 
+    /// Fired after the composer has accepted a submission — completed,
+    /// queued-for-later, or an edit saved — immediately before the
+    /// composer dismisses itself. Lets hosts surface their own
+    /// post-submit UI (toast, haptic, refresh) without needing to observe
+    /// SubmissionQueue directly.
+    let onSubmit: (() -> Void)?
+
     /// Non-nil when editing an already-submitted bulletin (vs a queued /
     /// drafted one). In this mode the composer seeds from the bulletin,
     /// skips draft persistence, and Submit PUTs directly through the
@@ -169,12 +176,14 @@ struct ReportComposerView<Map: View>: View {
         mapStyleURL: URL,
         onRevert: (() -> Void)? = nil,
         editing: Bulletin? = nil,
+        onSubmit: (() -> Void)? = nil,
         @ViewBuilder mapBuilder: @escaping (ComposerMapBinding) -> Map
     ) {
         _roadId = State(initialValue: roadId)
         self.mapStyleURL = mapStyleURL
         self.onRevert = onRevert
         self.editingBulletin = editing
+        self.onSubmit = onSubmit
         self.mapBuilder = mapBuilder
         _roadName = State(initialValue: editing?.pathName ?? "")
         // Geometry starts empty. `loadFullRoad()` populates it from
@@ -2210,6 +2219,7 @@ struct ReportComposerView<Map: View>: View {
             // typed content if they reopened the composer.
             clearDraftAfterSubmit()
             try? await Task.sleep(nanoseconds: 1_400_000_000)
+            onSubmit?()
             dismiss()
         } catch {
             BackroadStatusLog.composer.error("Submit failed non-retryable: \(error.localizedDescription, privacy: .public)")
@@ -2256,6 +2266,7 @@ struct ReportComposerView<Map: View>: View {
             _ = try await BackroadStatus.shared.updateBulletin(id: bulletin.id, input: input)
             submittedId = bulletin.id
             try? await Task.sleep(nanoseconds: 1_000_000_000)
+            onSubmit?()
             dismiss()
         } catch {
             BackroadStatusLog.composer.error("Edit submit failed: \(error.localizedDescription, privacy: .public)")

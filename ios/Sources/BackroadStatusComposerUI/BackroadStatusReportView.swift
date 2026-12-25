@@ -31,18 +31,25 @@ public struct BackroadStatusReportView<Map: View>: View {
     /// instead of going through the submission queue. Edits are
     /// online-only; the server enforces the 7-day edit window.
     let editing: Bulletin?
+    /// Called once the composer has accepted the user's submission,
+    /// immediately before it dismisses. Hosts can use this to show a
+    /// toast / haptic / refresh their feed. Fires for completed,
+    /// queued-offline, and edit-save paths.
+    let onSubmit: (() -> Void)?
 
     public init(
         roadId: String,
         mapStyleURL: URL,
         onRevert: (() -> Void)? = nil,
         editing: Bulletin? = nil,
+        onSubmit: (() -> Void)? = nil,
         @ViewBuilder map mapBuilder: @escaping (ComposerMapBinding) -> Map
     ) {
         self.roadId = roadId
         self.mapStyleURL = mapStyleURL
         self.onRevert = onRevert
         self.editing = editing
+        self.onSubmit = onSubmit
         self.mapBuilder = mapBuilder
     }
 
@@ -52,6 +59,7 @@ public struct BackroadStatusReportView<Map: View>: View {
             mapStyleURL: mapStyleURL,
             onRevert: onRevert,
             editing: editing,
+            onSubmit: onSubmit,
             mapBuilder: mapBuilder
         )
     }
