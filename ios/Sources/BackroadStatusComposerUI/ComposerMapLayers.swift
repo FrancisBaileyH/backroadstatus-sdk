@@ -74,7 +74,7 @@ enum ComposerMapLayers {
     /// + `pathLength` properties), plus four stacked line layers mirroring
     /// the web composer's `focusedPathHighlight` / `focusedPathBorder` /
     /// `focusedPath` / `focusedPathDash` styles.
-    static func installGeometryOverlay(provider: MapProvider) {
+    static func installGeometryOverlay(provider: MapProvider, insertBelow: String? = nil) {
         guard !provider.sourceExists(id: LayerID.geometrySource) else { return }
 
         try? provider.addSource(id: LayerID.geometrySource, spec: [
@@ -86,12 +86,18 @@ enum ComposerMapLayers {
         let mainColorExpr = conditionColorExpression(darkPalette: false)
         let darkColorExpr = conditionColorExpression(darkPalette: true)
 
-        let insertBelow = BackroadStatusMapLayers.featureCircleLayerId
-        let belowKey: String? = provider.layerExists(id: insertBelow)
-            ? insertBelow
-            : (provider.layerExists(id: BackroadStatusMapLayers.featureIconLayerId)
-                ? BackroadStatusMapLayers.featureIconLayerId
-                : nil)
+        let belowKey: String? = {
+            if let hostAnchor = insertBelow, provider.layerExists(id: hostAnchor) {
+                return hostAnchor
+            }
+            if provider.layerExists(id: BackroadStatusMapLayers.featureCircleLayerId) {
+                return BackroadStatusMapLayers.featureCircleLayerId
+            }
+            if provider.layerExists(id: BackroadStatusMapLayers.featureIconLayerId) {
+                return BackroadStatusMapLayers.featureIconLayerId
+            }
+            return nil
+        }()
 
         // Bottom of the group: blurred condition-tinted glow.
         try? provider.addLayer(spec: [

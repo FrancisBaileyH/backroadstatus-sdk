@@ -785,9 +785,22 @@ fun BackroadStatusReportScreen(
                             styleUrl = mapStyleUrl,
                             onReady = { provider ->
                                 mapDriver.attach(provider, pathId = currentRoadId)
-                                mapDriver.updateCoordinates(geometry.coordinates, previewConditions)
-                                mapDriver.updateSliderMarkers(sliderMarkers)
-                                mapDriver.updateCreatedFeatureMarkers(createdFeatureMarkers)
+                                // The `LaunchedEffect`s above (keyed on
+                                // `geometry.coordinates` / `previewConditions`
+                                // / `sliderMarkers` / `createdFeatureMarkers`)
+                                // push the current state into the driver on
+                                // every state change. Don't duplicate those
+                                // pushes here: this closure is captured by
+                                // `MapLibreComposerMap`'s one-shot
+                                // `LaunchedEffect(mapView)` and keeps the
+                                // first composition's `remember`'d
+                                // `previewConditions` / `hasGeometry`
+                                // snapshots, which are empty / false before
+                                // the road loads — invoking them later
+                                // clobbered the correct values pushed by the
+                                // LaunchedEffect and rendered the overlay as
+                                // UNKNOWN.
+                                //
                                 // Surface the native user-location puck so
                                 // the user can orient themselves while
                                 // picking conditions. Camera stays on the

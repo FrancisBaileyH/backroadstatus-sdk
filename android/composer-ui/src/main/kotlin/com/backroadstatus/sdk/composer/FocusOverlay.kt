@@ -26,9 +26,14 @@ object FocusOverlay {
      * base condition tiles will render both the tile stroke and this
      * overlay. That's intentional for the detail-sheet use case where the
      * overlay is a highlight, not a replacement.
+     *
+     * [focusedPathInsertBelowLayer] lets the host slot the overlay just
+     * above its tile road layers so POI / place symbols above the roads
+     * keep rendering on top of the focused road. Nil falls back to the
+     * SDK's default (feature-circle / icon anchors).
      */
-    fun install(provider: MapProvider) {
-        ComposerMapLayers.installGeometryOverlay(provider)
+    fun install(provider: MapProvider, focusedPathInsertBelowLayer: String? = null) {
+        ComposerMapLayers.installGeometryOverlay(provider, insertBelow = focusedPathInsertBelowLayer)
         ComposerMapLayers.installDistanceMarkerLayer(provider)
     }
 

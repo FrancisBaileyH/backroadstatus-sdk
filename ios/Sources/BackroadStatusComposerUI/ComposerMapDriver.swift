@@ -55,6 +55,14 @@ public final class ComposerMapDriver: ObservableObject {
     /// tap doesn't fling the user away from their current zoom.
     public var autoFit: Bool = true
 
+    /// Host-supplied style layer id to insert the focused-path overlay
+    /// below. Lets the host slot the overlay just above its tile road
+    /// layers so POI/place symbols that sit above the roads keep rendering
+    /// on top of the focused road. When nil (or the layer isn't present),
+    /// the driver falls back to inserting below the SDK's feature circle /
+    /// icon layers.
+    public var focusedPathInsertBelowLayer: String?
+
     public init() {}
 
     // MARK: - Lifecycle
@@ -127,7 +135,7 @@ public final class ComposerMapDriver: ObservableObject {
             ComposerMapLayers.excludeFocusedPath(provider: provider, pathId: pathId)
             hasExcludedFocusedPath = true
         }
-        ComposerMapLayers.installGeometryOverlay(provider: provider)
+        ComposerMapLayers.installGeometryOverlay(provider: provider, insertBelow: focusedPathInsertBelowLayer)
         ComposerMapLayers.installDistanceMarkerLayer(provider: provider)
         styleAttached = true
 

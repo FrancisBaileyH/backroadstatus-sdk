@@ -69,7 +69,7 @@ internal object ComposerMapLayers {
 
     // Focused-path overlay
 
-    fun installGeometryOverlay(provider: MapProvider) {
+    fun installGeometryOverlay(provider: MapProvider, insertBelow: String? = null) {
         if (provider.sourceExists(LayerId.geometrySource)) return
 
         try {
@@ -81,6 +81,7 @@ internal object ComposerMapLayers {
         val darkColorExpr = conditionColorExpression(darkPalette = true)
 
         val belowKey: String? = when {
+            insertBelow != null && provider.layerExists(insertBelow) -> insertBelow
             provider.layerExists(BackroadStatusMapLayers.featureCircleLayerId) ->
                 BackroadStatusMapLayers.featureCircleLayerId
             provider.layerExists(BackroadStatusMapLayers.featureIconLayerId) ->

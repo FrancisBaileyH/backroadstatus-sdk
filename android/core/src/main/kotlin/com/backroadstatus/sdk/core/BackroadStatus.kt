@@ -126,10 +126,17 @@ class BackroadStatus private constructor() {
     /**
      * Fetches full road geometry for a path. The composer uses this as the
      * primary source and falls back to tile-based stitching if this throws.
+     *
+     * Successful responses are also upserted into [GeometryStore] so the
+     * next [cachedRoad] read for this id returns fresh data — important
+     * when an offline pack carries stale conditions and the user taps the
+     * road's "Add Bulletin" before any other refresh path has run.
      */
     suspend fun road(context: Context, id: String): RoadDetail {
         val config = requireConfig()
-        return api.road(tokenProvider(context), config.issuer, id)
+        val detail = api.road(tokenProvider(context), config.issuer, id)
+        GeometryStore.sharedOrNull()?.upsert(detail)
+        return detail
     }
 
     /**
