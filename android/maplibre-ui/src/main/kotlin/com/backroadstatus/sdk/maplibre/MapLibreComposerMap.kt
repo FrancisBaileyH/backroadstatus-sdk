@@ -65,6 +65,11 @@ fun MapLibreComposerMap(
         map.setMinZoomPreference(4.0)
         map.setMaxZoomPreference(18.0)
         val provider = MapLibreMapProvider(mapView, map)
+        // binding.onReady wires the composer's own onStyleLoaded (via
+        // ComposerMapDriver.attach, which overwrites the field with a
+        // direct assignment). Install the host hook *after* so we chain
+        // on top of that handler instead of getting clobbered by it.
+        binding.onReady(provider)
         if (onStyleReady != null) {
             val previous = provider.onStyleLoaded
             provider.onStyleLoaded = {
@@ -72,7 +77,6 @@ fun MapLibreComposerMap(
                 provider.mapLibreStyle?.let { style -> onStyleReady(provider, style) }
             }
         }
-        binding.onReady(provider)
         val prepared = withContext(Dispatchers.IO) {
             StylePreparation.prepare(context, binding.styleUrl)
         }
